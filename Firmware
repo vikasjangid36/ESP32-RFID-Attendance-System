@@ -1,1 +1,2659 @@
 
+/*
+  =====================================================================
+   RFID ATTENDANCE SYSTEM v3.3  (ESP32 + RC522 + 16x2 I2C LCD + Google Sheets)
+  =====================================================================
+  Arduino IDE 2.x, Board: "ESP32 Dev Module", Partition: "Default 4MB with spiffs"
+  Arduino-ESP32 core 2.0.x ya 3.x dono chalna chahiye.
+
+  LIBRARIES (Library Manager se):
+    - MFRC522 (miguelbalboa)
+    - ArduinoJson  -> version 6.21.x  (7.x nahi)
+    - WebSockets   (Markus Sattler) -> 2.4.0 ya upar
+    - LiquidCrystal_I2C (Frank de Brabander)
+    - RTClib (Adafruit)  -> sirf agar USE_DS3231 = 1
+
+  WIRING:
+    RC522 : SDA/SS=GPIO5, SCK=18, MOSI=23, MISO=19, RST=GPIO4, 3.3V, GND
+    LCD   : SDA=GPIO21, SCL=GPIO22 (VCC 5V, GND)
+    Buzzer (active) : GPIO25 -> buzzer(+), buzzer(-) -> GND
+    Button : ek pin GPIO14, doosra pin seedha GND  (GPIO2 ko GND banana band!)
+    DS3231 (optional) : SDA=21, SCL=22 (LCD ke saath same I2C bus)
+
+  BUTTON:
+    Chhota press  -> LCD pe IP address 5 sec
+    5 sec hold    -> WiFi setup portal (hotspot RFID_Attendance_Setup, 192.168.4.1)
+*/
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <Wire.h>
+#include <MFRC522.h>
+#include <LittleFS.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <WebServer.h>
+#include <WebSocketsServer.h>
+#include <ESPmDNS.h>
+#include <ArduinoOTA.h>
+#include <Preferences.h>
+#include <ArduinoJson.h>
+#include <LiquidCrystal_I2C.h>
+#include <esp_task_wdt.h>
+#include <time.h>
+#include <sys/time.h>
+#include "mbedtls/sha256.h"
+#include "mbedtls/aes.h"
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  #include <esp_random.h>
+#else
+  #include <esp_system.h>
+#endif
+
+// ========================= CONFIG =========================
+#define SS_PIN      5
+#define RST_PIN     4
+#define BUZZER_PIN  25
+#define BUTTON_PIN  14
+#define I2C_SDA     21
+#define I2C_SCL     22
+
+#define USE_DS3231  0          // 1 = DS3231 RTC lagaya hai (offline me bhi sahi time)
+#define ENABLE_OTA  1
+#define OTA_PASSWORD "Ota-Lab-7Hq4Wz9Nm2"
+
+#define WS_PIN      "583917"         // "" = dashboard pe PIN nahi. Set karo (jaise "4821") to dashboard ko pehle
+                               // {"action":"auth","pin":"4821"} bhejna padega.
+#define SHEET_SECRET "SHEET_SECRET"        // agar Apps Script me secret check lagaya hai to yahan wahi daalo (&key=...)
+
+#define AP_SSID     "RFID_Attendance_Setup"
+#define AP_PASS     "LabSetup-4729"
+
+#define DEFAULT_SHEET_URL "PASTE_YOUR_APPS_SCRIPT_URL_HERE"
+
+#define BACKUP_AFTER_MIN    10        // roz 00:10 ke baad Sheet me backup
+
+// ---- ADMIN ----
+#define MAX_ADMINS          3
+#define ADMIN_FILE          "/admins.csv"
+#define ADMIN_SESSION_MS    600000UL   // dashboard admin session: 10 min (har admin action pe badhta hai)
+#define ADMIN_TAP_WINDOW_MS 60000UL    // admin card tap + dashboard unlock request ke beech max gap
+
+// ---- WIFI CARDS ----
+#define MAX_NETS            3          // device max itne WiFi networks yaad rakhta hai
+#define WF_MAGIC0           0xA7
+#define WF_MAGIC1           0x57
+
+// ---- CARD SECURITY ----
+// Har card ki apni secret key = SHA256(CARD_SECRET + card UID). Isse ek card ki key leak hone par baaki safe.
+// CARD_SECRET kahin likh ke rakho. Ye badla to saare secured cards dobara issue karne padenge. Max 40 chars.
+#define CARD_SECRET "ECBECE2253404"
+#define ALLOW_DEFAULT_KEY_CARDS 1     // 1 = purane (unsecured) cards bhi chalenge. Sab secure hone ke baad 0 karo.
+#define SECURE_NEW_CARDS        1     // 1 = smart_write par card ki key bhi badal do
+
+#define MAX_MEMBERS        200
+#define MIN_GAP_SEC        60        // IN ke itne sec baad hi OUT lagega (galti se double tap se bachav)
+#define AUTO_OUT_HOUR      23        // is time pe jo OUT nahi hue unka auto check-out
+#define AUTO_OUT_MIN       59
+#define LOG_KEEP_DAYS      60
+#define CARD_WAIT_MS       60000UL
+#define MAX_SESSIONS       12
+#define DEBOUNCE_MS        40
+#define LONG_PRESS_MS      5000
+#define SHEET_RETRY_MAX_MS 60000
+
+static const char* NTP1 = "pool.ntp.org";
+static const char* NTP2 = "time.google.com";
+static const uint32_t VALID_EPOCH = 1700000000UL;   // isse purana time = invalid (RTC/NTP set nahi)
+
+#define MEMBERS_FILE "/members.csv"
+#define QUEUE_FILE   "/sync.q"
+#define TMP_FILE     "/tmp.dat"
+
+#if USE_DS3231
+  #include <RTClib.h>
+  #include "esp_sntp.h"
+  RTC_DS3231 rtc;
+  bool rtcOk = false;
+#endif
+
+#ifndef WEBSOCKETS_SERVER_CLIENT_MAX
+  #define WEBSOCKETS_SERVER_CLIENT_MAX 5
+#endif
+
+// ========================= TYPES =========================
+struct Member {
+  char id[20];
+  char name[48];
+  char branch[20];
+  char year[8];
+  char uid[21];
+};
+
+struct DayState {
+  uint16_t sessions;
+  bool     open;
+  uint32_t firstIn;
+  uint32_t lastEvent;
+  uint32_t total;
+  uint32_t openSince;
+};
+
+enum PendMode { PEND_NONE, PEND_WRITE, PEND_BIND, PEND_SECURE, PEND_WIFI, PEND_ADMIN };
+enum JobKind { JOB_NONE, JOB_AWARD, JOB_BACKUP, JOB_RESTORE };
+
+struct Admin {
+  char uid[21];
+  char name[24];
+};
+
+struct GamRec {
+  char     id[20];
+  int32_t  credits;
+  uint16_t rank;
+  uint16_t streak;
+  uint8_t  level;
+  char     levelName[14];
+};
+
+// ========================= GLOBALS =========================
+MFRC522 mfrc522(SS_PIN, RST_PIN);
+LiquidCrystal_I2C* lcd = nullptr;
+WebServer server(80);
+WebSocketsServer webSocket(81);
+Preferences prefs;
+SemaphoreHandle_t fsMutex;
+
+Member   members[MAX_MEMBERS];
+int      memberCount = 0;
+DayState today[MAX_MEMBERS];
+String   todayDate = "";
+String   autoDoneDate = "";
+
+String   sheetURL = DEFAULT_SHEET_URL;
+
+bool     wifiUp = false;
+bool     hasCreds = false;
+bool     portalActive = false;
+uint32_t portalStart = 0;
+bool     otaStarted = false;
+bool     rfidOk = true;
+uint32_t restartAt = 0;
+
+volatile int      queueCount = 0;
+volatile uint32_t syncedTotal = 0;
+volatile bool     syncEvent = false;
+volatile bool     resetBackoff = false;
+
+bool wsAuthed[WEBSOCKETS_SERVER_CLIENT_MAX];
+
+PendMode pendMode = PEND_NONE;
+String   pId, pName, pBranch, pYear;
+uint32_t pStart = 0;
+
+String   lcdCache[2];
+String   msgL1, msgL2;
+uint32_t msgStart = 0, msgUntil = 0, ipUntil = 0;
+
+const byte DATA_BLOCKS[4] = { 1, 2, 4, 5 };
+
+// background jobs / card key state / admin / wifi / gamification
+volatile int  jobReq = JOB_NONE;
+volatile bool jobBusy = false;
+volatile bool jobDone = false;
+volatile int  jobKindDone = JOB_NONE;
+volatile bool jobOk = false;
+String   jobIn1 = "", jobOut = "";
+String   bkDone = "", bkStamp = "", awardName = "";
+MFRC522::MIFARE_Key curKey;
+bool     curKeyIsDefault = false;
+bool     allowDefaultNow = true;
+
+Admin    admins[MAX_ADMINS];
+int      adminCount = 0;
+bool     adminSess[WEBSOCKETS_SERVER_CLIENT_MAX];
+uint32_t adminSessUntil[WEBSOCKETS_SERVER_CLIENT_MAX];
+String   adminNameOf[WEBSOCKETS_SERVER_CLIENT_MAX];
+int      unlockReqClient = -1;
+uint32_t unlockReqUntil = 0;
+uint32_t adminTapUntil = 0;
+String   adminTapName = "";
+
+String   netSsid[MAX_NETS], netPass[MAX_NETS];
+int      netCount = 0, netIdx = 0;
+
+GamRec   gamRecs[MAX_MEMBERS];
+int      gamN = 0;
+String   fL1 = "", fL2 = "";
+uint32_t fMs = 0;
+
+struct Lock {
+  Lock()  { xSemaphoreTakeRecursive(fsMutex, portMAX_DELAY); }
+  ~Lock() { xSemaphoreGiveRecursive(fsMutex); }
+};
+
+// ========================= SMALL HELPERS =========================
+bool timeValid() { return time(nullptr) > (time_t)VALID_EPOCH; }
+
+String fmtClock(time_t t, const char* f) {
+  struct tm tm;
+  localtime_r(&t, &tm);
+  char b[48];
+  strftime(b, sizeof(b), f, &tm);
+  return String(b);
+}
+String dateIso(time_t t) { return fmtClock(t, "%Y-%m-%d"); }
+String hms(time_t t)     { return fmtClock(t, "%H:%M:%S"); }
+String timeIST()         { return timeValid() ? hms(time(nullptr)) + " IST" : String("00:00:00 IST"); }
+String dateIST()         { return timeValid() ? fmtClock(time(nullptr), "%d-%m-%Y") + " IST" : String("00-00-0000 IST"); }
+
+String fullIST() {
+  if (!timeValid()) return "Time not set";
+  static const char* WD[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+  static const char* MO[] = { "January", "February", "March", "April", "May", "June",
+                              "July", "August", "September", "October", "November", "December" };
+  time_t n = time(nullptr);
+  struct tm tm;
+  localtime_r(&n, &tm);
+  char b[120];
+  snprintf(b, sizeof(b), "%s, %d %s %d, %02d:%02d:%02d IST", WD[tm.tm_wday], tm.tm_mday, MO[tm.tm_mon],
+           tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec);
+  return String(b);
+}
+
+time_t dateAt(const String& iso, int h, int m) {
+  struct tm tm;
+  memset(&tm, 0, sizeof(tm));
+  tm.tm_year = iso.substring(0, 4).toInt() - 1900;
+  tm.tm_mon  = iso.substring(5, 7).toInt() - 1;
+  tm.tm_mday = iso.substring(8, 10).toInt();
+  tm.tm_hour = h;
+  tm.tm_min  = m;
+  tm.tm_isdst = -1;
+  return mktime(&tm);
+}
+
+String fmtDur(uint32_t s) {
+  char b[16];
+  snprintf(b, sizeof(b), "%02u:%02u:%02u", (unsigned)(s / 3600), (unsigned)((s % 3600) / 60), (unsigned)(s % 60));
+  return String(b);
+}
+
+bool validDate(const String& d) {
+  if (d.length() != 10 || d[4] != '-' || d[7] != '-') return false;
+  for (int i = 0; i < 10; i++) {
+    if (i == 4 || i == 7) continue;
+    if (!isDigit(d[i])) return false;
+  }
+  return true;
+}
+
+String jEsc(const String& s) {
+  String o;
+  o.reserve(s.length() + 8);
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"') o += "\\\"";
+    else if (c == '\\') o += "\\\\";
+    else if ((uint8_t)c < 0x20) o += ' ';
+    else o += c;
+  }
+  return o;
+}
+
+String jMsg(const char* type, const String& msg) {
+  return String("{\"type\":\"") + type + "\",\"message\":\"" + jEsc(msg) + "\",\"timestamp\":\"" + timeIST() + "\"}";
+}
+
+String urlEnc(const String& s) {
+  static const char* hex = "0123456789ABCDEF";
+  String o;
+  o.reserve(s.length() * 3);
+  for (size_t i = 0; i < s.length(); i++) {
+    uint8_t c = (uint8_t)s[i];
+    if (c < 128 && (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')) o += (char)c;
+    else { o += '%'; o += hex[c >> 4]; o += hex[c & 15]; }
+  }
+  return o;
+}
+
+String htmlEsc(String s) {
+  s.replace("&", "&amp;"); s.replace("<", "&lt;"); s.replace(">", "&gt;");
+  s.replace("'", "&#39;"); s.replace("\"", "&quot;");
+  return s;
+}
+
+String cleanField(String s) {
+  s.replace("|", " "); s.replace("\r", " "); s.replace("\n", " ");
+  s.trim();
+  return s;
+}
+
+void copyStr(char* d, size_t n, const String& s) {
+  size_t l = s.length();
+  if (l >= n) l = n - 1;
+  memcpy(d, s.c_str(), l);
+  d[l] = 0;
+}
+
+int splitPipe(const String& s, String* out, int maxN) {
+  int n = 0, start = 0;
+  while (n < maxN) {
+    int p = s.indexOf('|', start);
+    if (p < 0 || n == maxN - 1) { out[n++] = s.substring(start); break; }
+    out[n++] = s.substring(start, p);
+    start = p + 1;
+  }
+  return n;
+}
+
+bool atomicReplace(const char* tmp, const char* dst) {
+  if (LittleFS.rename(tmp, dst)) return true;
+  LittleFS.remove(dst);
+  return LittleFS.rename(tmp, dst);
+}
+
+String getSheetUrl() { Lock l; return sheetURL; }
+
+// ========================= BUZZER =========================
+void beep(int n, int on, int off) {
+  for (int i = 0; i < n; i++) {
+    digitalWrite(BUZZER_PIN, HIGH); delay(on);
+    digitalWrite(BUZZER_PIN, LOW);
+    if (i < n - 1) delay(off);
+  }
+}
+void beepIn()       { beep(1, 150, 0); }
+void beepOut()      { beep(2, 100, 100); }
+void beepComplete() { beep(1, 600, 0); }
+void beepError()    { beep(3, 80, 80); }
+void beepSuccess()  { beep(2, 200, 100); }
+
+// ========================= LCD =========================
+String asciiOnly(const String& s) {
+  String o;
+  for (size_t i = 0; i < s.length(); i++) {
+    uint8_t c = (uint8_t)s[i];
+    if (c < 0x80) { if (c >= 32) o += (char)c; }
+    else if (c >= 0xC0) o += '?';
+  }
+  return o;
+}
+
+void lcdRow(uint8_t r, const String& s) {
+  if (!lcd) return;
+  String t = s;
+  if (t.length() > 16) t = t.substring(0, 16);
+  while (t.length() < 16) t += ' ';
+  if (t == lcdCache[r]) return;
+  lcdCache[r] = t;
+  lcd->setCursor(0, r);
+  lcd->print(t);
+}
+
+void renderLcd() {
+  if (!lcd) return;
+  uint32_t now = millis();
+
+  if (ipUntil && (int32_t)(ipUntil - now) > 0) {
+    if (portalActive) { lcdRow(0, "Setup IP:"); lcdRow(1, WiFi.softAPIP().toString()); }
+    else { lcdRow(0, "IP Address:"); lcdRow(1, wifiUp ? WiFi.localIP().toString() : String("Not connected")); }
+    return;
+  }
+  ipUntil = 0;
+
+  if (msgUntil && (int32_t)(msgUntil - now) > 0) {
+    lcdRow(0, msgL1);
+    if (msgL2.length() > 16) {
+      int span = msgL2.length() - 16;
+      int off = ((now - msgStart) / 400) % (span + 3);
+      if (off > span) off = span;
+      lcdRow(1, msgL2.substring(off));
+    } else lcdRow(1, msgL2);
+    return;
+  }
+  if (msgUntil) {
+    msgUntil = 0;
+    if (fMs) {                       // follow-up message (jaise level / credits ya lab me total time)
+      msgL1 = fL1; msgL2 = fL2;
+      msgStart = now;
+      msgUntil = now + fMs;
+      fMs = 0;
+      renderLcd();
+      return;
+    }
+  }
+
+  if (portalActive) { lcdRow(0, "WiFi Setup Mode"); lcdRow(1, "192.168.4.1"); return; }
+  if (!rfidOk)      { lcdRow(0, "RFID reader ERR"); lcdRow(1, "Check wiring"); return; }
+  if (!timeValid()) { lcdRow(0, "Time Not Set"); lcdRow(1, wifiUp ? "Syncing NTP..." : "Need WiFi / RTC"); return; }
+
+  lcdRow(0, hms(time(nullptr)) + (wifiUp ? " Online" : " Offline"));
+  if (queueCount > 0) lcdRow(1, "Pending: " + String((int)queueCount));
+  else lcdRow(1, "Please Scan Now");
+}
+
+void showMsg(const String& a, const String& b, uint32_t ms) {
+  fMs = 0;
+  msgL1 = asciiOnly(a);
+  msgL2 = asciiOnly(b);
+  msgStart = millis();
+  msgUntil = millis() + ms;
+  ipUntil = 0;
+  renderLcd();
+}
+
+void updateDisplay() {
+  static uint32_t last = 0;
+  if (millis() - last < 200) return;
+  last = millis();
+  renderLcd();
+}
+
+void initLcd() {
+  uint8_t addr = 0x27;
+  Wire.beginTransmission(0x27);
+  if (Wire.endTransmission() != 0) {
+    Wire.beginTransmission(0x3F);
+    if (Wire.endTransmission() == 0) addr = 0x3F;
+  }
+  lcd = new LiquidCrystal_I2C(addr, 16, 2);
+  lcd->init();
+  lcd->backlight();
+  lcd->clear();
+  lcdCache[0] = ""; lcdCache[1] = "";
+}
+
+// ========================= MEMBERS =========================
+int findMemberById(const char* id) {
+  for (int i = 0; i < memberCount; i++) if (strcmp(members[i].id, id) == 0) return i;
+  return -1;
+}
+int findMemberByUid(const String& uid) {
+  if (uid.length() == 0) return -1;
+  for (int i = 0; i < memberCount; i++) if (members[i].uid[0] && uid.equals(members[i].uid)) return i;
+  return -1;
+}
+
+void loadMembers() {
+  Lock l;
+  memberCount = 0;
+  File f = LittleFS.open(MEMBERS_FILE, "r");
+  if (!f) return;
+  while (f.available() && memberCount < MAX_MEMBERS) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (!line.length()) continue;
+    String p[5];
+    int n = splitPipe(line, p, 5);
+    if (n < 4 || !p[0].length()) continue;
+    if (findMemberById(p[0].c_str()) >= 0) continue;
+    Member& m = members[memberCount];
+    copyStr(m.id, sizeof(m.id), p[0]);
+    copyStr(m.name, sizeof(m.name), p[1]);
+    copyStr(m.branch, sizeof(m.branch), p[2]);
+    copyStr(m.year, sizeof(m.year), p[3]);
+    String u = (n >= 5) ? p[4] : String("");
+    u.trim(); u.toUpperCase();
+    copyStr(m.uid, sizeof(m.uid), u);
+    memberCount++;
+  }
+  f.close();
+  todayDate = "";
+}
+
+bool saveMembers() {
+  Lock l;
+  File f = LittleFS.open(TMP_FILE, "w");
+  if (!f) return false;
+  bool ok = true;
+  for (int i = 0; i < memberCount; i++) {
+    String line = String(members[i].id) + "|" + members[i].name + "|" + members[i].branch + "|" +
+                  members[i].year + "|" + members[i].uid + "\n";
+    ok &= (f.print(line) == line.length());
+  }
+  f.close();
+  if (!ok) { LittleFS.remove(TMP_FILE); return false; }
+  return atomicReplace(TMP_FILE, MEMBERS_FILE);
+}
+
+bool addMemberRecord(String id, String name, String branch, String year, const String& uid, String& err) {
+  id = cleanField(id); name = cleanField(name); branch = cleanField(branch); year = cleanField(year);
+  if (!id.length() || !name.length()) { err = "ID and Name required"; return false; }
+  if (id.length() >= sizeof(Member::id) || name.length() >= sizeof(Member::name) ||
+      branch.length() >= sizeof(Member::branch) || year.length() >= sizeof(Member::year)) {
+    err = "Field too long"; return false;
+  }
+  Lock l;
+  if (findMemberById(id.c_str()) >= 0) { err = "Member ID already exists"; return false; }
+  if (memberCount >= MAX_MEMBERS) { err = "Member limit reached"; return false; }
+  Member& m = members[memberCount];
+  copyStr(m.id, sizeof(m.id), id);
+  copyStr(m.name, sizeof(m.name), name);
+  copyStr(m.branch, sizeof(m.branch), branch);
+  copyStr(m.year, sizeof(m.year), year);
+  copyStr(m.uid, sizeof(m.uid), uid);
+  memberCount++;
+  if (!saveMembers()) { memberCount--; err = "Failed to save member"; return false; }
+  todayDate = "";
+  return true;
+}
+
+bool deleteMemberRecord(const String& id, String& deletedName) {
+  Lock l;
+  int idx = findMemberById(id.c_str());
+  if (idx < 0) return false;
+  deletedName = members[idx].name;
+  Member backup[1];
+  backup[0] = members[idx];
+  for (int i = idx; i < memberCount - 1; i++) members[i] = members[i + 1];
+  memberCount--;
+  if (!saveMembers()) {                       // rollback
+    for (int i = memberCount; i > idx; i--) members[i] = members[i - 1];
+    members[idx] = backup[0];
+    memberCount++;
+    return false;
+  }
+  todayDate = "";
+  return true;
+}
+
+// ========================= ATTENDANCE LOG =========================
+String evPath(const String& date) { return "/ev_" + date + ".log"; }
+
+bool appendEvent(const String& date, time_t t, const char* id, char type) {
+  Lock l;
+  File f = LittleFS.open(evPath(date), "a");
+  if (!f) return false;
+  String line = String((unsigned long)t) + "|" + id + "|" + String(type) + "\n";
+  size_t w = f.print(line);
+  f.close();
+  return w == line.length();
+}
+
+void applyEvent(DayState& d, uint32_t t, char type) {
+  if (type == 'I') {
+    if (d.open) return;
+    d.sessions++;
+    d.open = true;
+    d.openSince = t;
+    if (d.sessions == 1) d.firstIn = t;
+    d.lastEvent = t;
+  } else if (type == 'O' || type == 'X') {
+    if (!d.open) return;
+    d.total += (t > d.openSince) ? (t - d.openSince) : 0;
+    d.open = false;
+    d.lastEvent = t;
+  }
+}
+
+void computeDay(const String& date, DayState* arr) {
+  memset(arr, 0, sizeof(DayState) * MAX_MEMBERS);
+  Lock l;
+  File f = LittleFS.open(evPath(date), "r");
+  if (!f) return;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() < 5) continue;
+    String p[3];
+    if (splitPipe(line, p, 3) < 3) continue;
+    int idx = findMemberById(p[1].c_str());
+    if (idx < 0) continue;
+    applyEvent(arr[idx], strtoul(p[0].c_str(), NULL, 10), p[2].length() ? p[2][0] : 0);
+  }
+  f.close();
+}
+
+int loadSessions(const String& date, const char* id, uint32_t* inE, uint32_t* outE, int maxN) {
+  int n = 0;
+  Lock l;
+  File f = LittleFS.open(evPath(date), "r");
+  if (!f) return 0;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() < 5) continue;
+    String p[3];
+    if (splitPipe(line, p, 3) < 3) continue;
+    if (p[1] != id) continue;
+    uint32_t t = strtoul(p[0].c_str(), NULL, 10);
+    char type = p[2].length() ? p[2][0] : 0;
+    if (type == 'I') {
+      if (n > 0 && outE[n - 1] == 0) continue;
+      if (n < maxN) { inE[n] = t; outE[n] = 0; n++; }
+    } else if (type == 'O' || type == 'X') {
+      if (n > 0 && outE[n - 1] == 0) outE[n - 1] = t;
+    }
+  }
+  f.close();
+  return n;
+}
+
+bool ensureToday(time_t now) {
+  if (!timeValid()) return false;
+  String d = dateIso(now);
+  if (d != todayDate) {
+    todayDate = d;
+    computeDay(d, today);
+  }
+  return true;
+}
+bool ensureTodayNow() { return timeValid() && ensureToday(time(nullptr)); }
+
+int closeOpenSessions(const String& date, time_t closeT, DayState* arr) {
+  int n = 0;
+  for (int i = 0; i < memberCount; i++) {
+    DayState& d = arr[i];
+    if (!d.open) continue;
+    time_t ct = closeT;
+    if ((time_t)d.openSince > ct) ct = (time_t)d.openSince;
+    if (appendEvent(date, ct, members[i].id, 'X')) {
+      applyEvent(d, (uint32_t)ct, 'X');
+      Lock l;
+      File q = LittleFS.open(QUEUE_FILE, "a");
+      if (q) { q.print(date + "|" + members[i].id + "|0\n"); q.close(); queueCount = queueCount + 1; }
+      n++;
+    }
+  }
+  return n;
+}
+
+// ========================= SYNC QUEUE =========================
+bool queuePush(const String& date, const char* id, int flag) {
+  Lock l;
+  File f = LittleFS.open(QUEUE_FILE, "a");
+  if (!f) return false;
+  String line = date + "|" + id + "|" + String(flag) + "\n";
+  size_t w = f.print(line);
+  f.close();
+  if (w != line.length()) return false;
+  queueCount = queueCount + 1;
+  return true;
+}
+
+int countQueue() {
+  Lock l;
+  File f = LittleFS.open(QUEUE_FILE, "r");
+  if (!f) return 0;
+  int n = 0;
+  while (f.available()) { String s = f.readStringUntil('\n'); s.trim(); if (s.length()) n++; }
+  f.close();
+  return n;
+}
+
+void popQueue() {
+  Lock l;
+  File f = LittleFS.open(QUEUE_FILE, "r");
+  if (!f) { queueCount = 0; return; }
+  f.readStringUntil('\n');
+  File t = LittleFS.open(TMP_FILE, "w");
+  if (!t) { f.close(); return; }
+  int n = 0;
+  while (f.available()) {
+    String s = f.readStringUntil('\n');
+    s.trim();
+    if (s.length()) { t.print(s); t.print('\n'); n++; }
+  }
+  f.close(); t.close();
+  if (n == 0) { LittleFS.remove(TMP_FILE); LittleFS.remove(QUEUE_FILE); }
+  else atomicReplace(TMP_FILE, QUEUE_FILE);
+  queueCount = n;
+}
+
+void clearQueue() {
+  Lock l;
+  LittleFS.remove(QUEUE_FILE);
+  queueCount = 0;
+}
+
+// returns 1 = sent/dropped OK, 0 = failed (retry later)
+int syncOne() {
+  String url = getSheetUrl();
+  if (!url.startsWith("https://")) return 0;
+
+  String date, id, name, branch, year, ins, outs;
+  int flag = 0;
+  {
+    Lock l;
+    File f = LittleFS.open(QUEUE_FILE, "r");
+    if (!f) { queueCount = 0; return 1; }
+    String line = f.readStringUntil('\n');
+    f.close();
+    line.trim();
+    String p[3];
+    if (!line.length() || splitPipe(line, p, 3) < 3) { popQueue(); return 1; }
+    date = p[0]; id = p[1]; flag = p[2].toInt();
+    int idx = findMemberById(id.c_str());
+    if (idx < 0 || !validDate(date)) { popQueue(); return 1; }
+    name = members[idx].name; branch = members[idx].branch; year = members[idx].year;
+
+    uint32_t inE[MAX_SESSIONS], outE[MAX_SESSIONS];
+    int n = loadSessions(date, id.c_str(), inE, outE, MAX_SESSIONS);
+    if (n == 0) { popQueue(); return 1; }
+    for (int i = 0; i < n; i++) {
+      ins += hms(inE[i]) + "\n";
+      outs += (outE[i] ? hms(outE[i]) : String("")) + "\n";
+    }
+    ins.trim(); outs.trim();
+  }
+
+  url += (url.indexOf('?') >= 0) ? "&" : "?";
+  url += String("action=") + (flag ? "new_entry" : "update_out");
+  url += "&date=" + urlEnc(date);
+  url += "&id=" + urlEnc(id);
+  url += "&name=" + urlEnc(name);
+  url += "&branch=" + urlEnc(branch);
+  url += "&year=" + urlEnc(year);
+  url += "&in_time=" + urlEnc(ins);
+  url += "&out_time=" + urlEnc(outs);
+  url += "&status=Present";
+  if (strlen(SHEET_SECRET)) url += String("&key=") + urlEnc(SHEET_SECRET);
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setConnectTimeout(8000);
+  http.setTimeout(15000);
+  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+  int code = -1;
+  String body;
+  if (http.begin(client, url)) {
+    http.addHeader("User-Agent", "ESP32-RFID/3.2");
+    code = http.GET();
+    if (code > 0) body = http.getString();
+    http.end();
+  }
+  body.trim();
+  Serial.printf("[SYNC] %s %s -> HTTP %d reply: %s\n", id.c_str(), flag ? "NEW" : "UPD", code, body.substring(0, 60).c_str());
+  bool replyOk = (code >= 200 && code < 300) && body.startsWith("OK");
+  bool badEntry = (code >= 200 && code < 300) && body.startsWith("ERR|Bad params");   // kabhi theek na hone wali entry: hata do
+  if (replyOk || badEntry) {
+    if (replyOk && body.startsWith("OK|")) {            // OK|credits|rank|streak|levelNo|levelName
+      String g[6];
+      if (splitPipe(body, g, 6) >= 5) gamUpdate(id.c_str(), g[1].toInt(), g[2].toInt(), g[3].toInt(), g[4].toInt(), g[5]);
+    }
+    { Lock l; popQueue(); }
+    return 1;
+  }
+  return 0;
+}
+
+String sheetBase(const char* action) {
+  String u = getSheetUrl();
+  u += (u.indexOf('?') >= 0) ? "&" : "?";
+  u += String("action=") + action;
+  if (strlen(SHEET_SECRET)) u += String("&key=") + urlEnc(SHEET_SECRET);
+  return u;
+}
+
+// body != nullptr => POST (Apps Script 302 deta hai, par kaam ho chuka hota hai), warna GET (redirect follow)
+int httpRequest(const String& url, const String* body, String* resp) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setConnectTimeout(8000);
+  http.setTimeout(20000);
+  http.setFollowRedirects(body ? HTTPC_DISABLE_FOLLOW_REDIRECTS : HTTPC_FORCE_FOLLOW_REDIRECTS);
+  if (!http.begin(client, url)) return -1;
+  http.addHeader("User-Agent", "ESP32-RFID/3.1");
+  int code;
+  if (body) {
+    http.addHeader("Content-Type", "text/plain");
+    code = http.POST((uint8_t*)body->c_str(), body->length());
+  } else code = http.GET();
+  if (resp && code > 0) *resp = http.getString();
+  http.end();
+  return code;
+}
+
+String membersCsv() {
+  Lock l;
+  String s;
+  for (int i = 0; i < memberCount; i++)
+    s += String(members[i].id) + "|" + members[i].name + "|" + members[i].branch + "|" + members[i].year + "|" + members[i].uid + "\n";
+  return s;
+}
+
+String readEventsFile(const String& date) {
+  Lock l;
+  File f = LittleFS.open(evPath(date), "r");
+  if (!f) return "";
+  String s = f.readString();
+  f.close();
+  return s;
+}
+
+void runJob() {
+  int kind = jobReq;
+  String in1;
+  { Lock l; in1 = jobIn1; }
+  jobBusy = true;
+  jobReq = JOB_NONE;
+  bool ok = false;
+  String out;
+  if (WiFi.status() == WL_CONNECTED && getSheetUrl().startsWith("https://")) {
+    if (kind == JOB_AWARD) {
+      int code = httpRequest(in1, nullptr, &out);
+      ok = (code >= 200 && code < 300);
+    } else if (kind == JOB_BACKUP) {
+      bool okM = true, okE = true;
+      String mc = membersCsv();
+      if (mc.length()) { int c = httpRequest(sheetBase("backup_members"), &mc, nullptr); okM = (c >= 200 && c < 400); }
+      String ev = readEventsFile(in1);
+      if (ev.length()) {
+        int c = httpRequest(sheetBase("backup_events") + "&date=" + urlEnc(in1), &ev, nullptr);
+        okE = (c >= 200 && c < 400);
+      }
+      ok = okM && okE;
+    } else if (kind == JOB_RESTORE) {
+      int code = httpRequest(sheetBase("get_members_backup"), nullptr, &out);
+      ok = (code >= 200 && code < 300) && out.length() > 0;
+    }
+  }
+  { Lock l; jobOut = out; }
+  jobOk = ok;
+  jobKindDone = kind;
+  jobDone = true;
+  jobBusy = false;
+}
+
+void netTask(void*) {
+  int fails = 0;
+  for (;;) {
+    if (jobReq != JOB_NONE) { runJob(); continue; }
+    if (WiFi.status() == WL_CONNECTED && queueCount > 0) {
+      if (!getSheetUrl().startsWith("https://")) { vTaskDelay(pdMS_TO_TICKS(5000)); continue; }
+      int r = syncOne();
+      if (r == 1) {
+        fails = 0;
+        syncedTotal = syncedTotal + 1;
+        syncEvent = true;
+        vTaskDelay(pdMS_TO_TICKS(250));
+      } else {
+        fails++;
+        uint32_t wait = 3000UL * fails;
+        if (wait > SHEET_RETRY_MAX_MS) wait = SHEET_RETRY_MAX_MS;
+        for (uint32_t w = 0; w < wait && !resetBackoff && jobReq == JOB_NONE; w += 250) vTaskDelay(pdMS_TO_TICKS(250));
+        resetBackoff = false;
+      }
+    } else {
+      fails = 0;
+      vTaskDelay(pdMS_TO_TICKS(500));
+    }
+  }
+}
+
+// ========================= RFID =========================
+String uidHex() {
+  String s;
+  for (byte i = 0; i < mfrc522.uid.size; i++) {
+    if (mfrc522.uid.uidByte[i] < 0x10) s += '0';
+    s += String(mfrc522.uid.uidByte[i], HEX);
+  }
+  s.toUpperCase();
+  return s;
+}
+
+bool isClassic() {
+  MFRC522::PICC_Type t = mfrc522.PICC_GetType(mfrc522.uid.sak);
+  return t == MFRC522::PICC_TYPE_MIFARE_MINI || t == MFRC522::PICC_TYPE_MIFARE_1K || t == MFRC522::PICC_TYPE_MIFARE_4K;
+}
+
+void deriveKey(MFRC522::MIFARE_Key& key) {
+  uint8_t in[64];
+  size_t n = strlen(CARD_SECRET);
+  if (n > 40) n = 40;
+  memcpy(in, CARD_SECRET, n);
+  size_t u = mfrc522.uid.size > 10 ? 10 : mfrc522.uid.size;
+  memcpy(in + n, mfrc522.uid.uidByte, u);
+  uint8_t out[32];
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  mbedtls_sha256(in, n + u, out, 0);
+#else
+  mbedtls_sha256_ret(in, n + u, out, 0);
+#endif
+  memcpy(key.keyByte, out, 6);
+}
+
+bool authWith(byte block, MFRC522::MIFARE_Key* key) {
+  byte trailer = (block / 4) * 4 + 3;
+  return mfrc522.PCD_Authenticate(MFRC522::PICC_CMD_MF_AUTH_KEY_A, trailer, key, &(mfrc522.uid)) == MFRC522::STATUS_OK;
+}
+
+bool reselectCard() {
+  mfrc522.PCD_StopCrypto1();
+  byte atqa[2];
+  byte sz = sizeof(atqa);
+  MFRC522::StatusCode st = mfrc522.PICC_RequestA(atqa, &sz);
+  if (st != MFRC522::STATUS_OK) { sz = sizeof(atqa); st = mfrc522.PICC_WakeupA(atqa, &sz); }
+  if (st != MFRC522::STATUS_OK) return false;
+  return mfrc522.PICC_ReadCardSerial();
+}
+
+// Card ki sahi key dhundho: pehle private key, phir (agar allowed) default FF key
+bool prepareCard(bool allowDefault) {
+  allowDefaultNow = allowDefault;
+  deriveKey(curKey);
+  curKeyIsDefault = false;
+  if (authWith(1, &curKey)) return true;
+  if (!allowDefault) return false;
+  if (!reselectCard()) return false;
+  for (byte i = 0; i < 6; i++) curKey.keyByte[i] = 0xFF;
+  curKeyIsDefault = true;
+  return authWith(1, &curKey);
+}
+
+bool authBlock(byte block) {
+  if (authWith(block, &curKey)) return true;
+  if (!reselectCard()) return false;
+  MFRC522::MIFARE_Key alt;
+  if (curKeyIsDefault) deriveKey(alt);
+  else {
+    if (!allowDefaultNow) return false;
+    for (byte i = 0; i < 6; i++) alt.keyByte[i] = 0xFF;
+  }
+  return authWith(block, &alt);
+}
+
+// Sector 0 (block 3) aur sector 1 (block 7) ke trailer me private key likho.
+// Access bits standard FF 07 80 69 hi rakhe hain, isliye card brick nahi hota.
+bool secureTrailers() {
+  MFRC522::MIFARE_Key nk;
+  deriveKey(nk);
+  static const byte trailers[2] = { 3, 7 };
+  for (int i = 0; i < 2; i++) {
+    if (!authBlock(trailers[i])) return false;
+    byte buf[16];
+    memcpy(buf, nk.keyByte, 6);
+    buf[6] = 0xFF; buf[7] = 0x07; buf[8] = 0x80; buf[9] = 0x69;
+    memcpy(buf + 10, nk.keyByte, 6);
+    if (mfrc522.MIFARE_Write(trailers[i], buf, 16) != MFRC522::STATUS_OK) return false;
+  }
+  curKey = nk;
+  curKeyIsDefault = false;
+  return true;
+}
+
+bool verifySecured() {
+  mfrc522.PCD_StopCrypto1();
+  mfrc522.PICC_HaltA();
+  byte atqa[2];
+  byte sz = sizeof(atqa);
+  if (mfrc522.PICC_WakeupA(atqa, &sz) != MFRC522::STATUS_OK) return false;
+  if (!mfrc522.PICC_ReadCardSerial()) return false;
+  MFRC522::MIFARE_Key k;
+  deriveKey(k);
+  if (!authWith(1, &k)) return false;
+  if (!authWith(5, &k)) return false;
+  curKey = k;
+  curKeyIsDefault = false;
+  return true;
+}
+
+bool readCardData(String& out) {
+  out = "";
+  for (int i = 0; i < 4; i++) {
+    byte b = DATA_BLOCKS[i];
+    if (!authBlock(b)) return false;
+    byte buf[18];
+    byte sz = sizeof(buf);
+    if (mfrc522.MIFARE_Read(b, buf, &sz) != MFRC522::STATUS_OK) return false;
+    for (byte j = 0; j < 16; j++) if (buf[j]) out += (char)buf[j];
+  }
+  out.trim();
+  return true;
+}
+
+bool writeCardData(const String& data) {
+  if (data.length() > 64) return false;
+  size_t pos = 0;
+  for (int i = 0; i < 4; i++) {
+    byte b = DATA_BLOCKS[i];
+    if (!authBlock(b)) return false;
+    byte buf[16];
+    memset(buf, 0, 16);
+    for (int j = 0; j < 16 && pos < data.length(); j++) buf[j] = (byte)data[pos++];
+    if (mfrc522.MIFARE_Write(b, buf, 16) != MFRC522::STATUS_OK) return false;
+  }
+  String back;
+  if (!readCardData(back)) return false;
+  if (back != data) return false;
+#if SECURE_NEW_CARDS
+  if (!secureTrailers()) return false;
+  if (!verifySecured()) return false;
+#endif
+  return true;
+}
+
+bool readCardRaw(byte* out) {
+  for (int i = 0; i < 4; i++) {
+    byte b = DATA_BLOCKS[i];
+    if (!authBlock(b)) return false;
+    byte buf[18];
+    byte sz = sizeof(buf);
+    if (mfrc522.MIFARE_Read(b, buf, &sz) != MFRC522::STATUS_OK) return false;
+    memcpy(out + i * 16, buf, 16);
+  }
+  return true;
+}
+
+String rawToText(const byte* raw) {
+  String t;
+  for (int i = 0; i < 64; i++) if (raw[i]) t += (char)raw[i];
+  t.trim();
+  return t;
+}
+
+// 64 byte raw data likho, verify karo, phir card ko private key se secure karo (WiFi / admin cards ke liye zaroori)
+bool writeRawSecured(const byte* data64) {
+  for (int i = 0; i < 4; i++) {
+    byte b = DATA_BLOCKS[i];
+    if (!authBlock(b)) return false;
+    if (mfrc522.MIFARE_Write(b, (byte*)(data64 + i * 16), 16) != MFRC522::STATUS_OK) return false;
+  }
+  byte back[64];
+  if (!readCardRaw(back)) return false;
+  if (memcmp(back, data64, 64) != 0) return false;
+  if (!secureTrailers()) return false;
+  return verifySecured();
+}
+
+void sha256buf(const uint8_t* in, size_t n, uint8_t* out) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  mbedtls_sha256(in, n, out, 0);
+#else
+  mbedtls_sha256_ret(in, n, out, 0);
+#endif
+}
+
+// WiFi card ka encryption key = SHA256("WIFI|" + CARD_SECRET + card UID). Sector key alag cheez hai.
+void wifiKey(byte* key16) {
+  uint8_t in[64];
+  size_t n = 5;
+  memcpy(in, "WIFI|", 5);
+  size_t sl = strlen(CARD_SECRET);
+  if (sl > 40) sl = 40;
+  memcpy(in + n, CARD_SECRET, sl);
+  n += sl;
+  size_t u = mfrc522.uid.size > 10 ? 10 : mfrc522.uid.size;
+  memcpy(in + n, mfrc522.uid.uidByte, u);
+  n += u;
+  uint8_t out[32];
+  sha256buf(in, n, out);
+  memcpy(key16, out, 16);
+}
+
+// Layout: [0]=magic0 [1]=magic1 [2]=len [3]=xor checksum [4..19]=IV [20..63]=AES-CTR(ssid + "\n" + password)
+bool buildWifiCard(const String& ssid, const String& pass, byte* out64) {
+  String pt = ssid + "\n" + pass;
+  if (!ssid.length() || pt.length() > 44) return false;
+  byte iv[16];
+  for (int i = 0; i < 16; i += 4) { uint32_t r = esp_random(); memcpy(iv + i, &r, 4); }
+  byte key[16];
+  wifiKey(key);
+  byte nonce[16], stream[16];
+  memcpy(nonce, iv, 16);
+  size_t off = 0;
+  memset(out64, 0, 64);
+  out64[0] = WF_MAGIC0;
+  out64[1] = WF_MAGIC1;
+  out64[2] = (byte)pt.length();
+  byte chk = 0;
+  for (size_t i = 0; i < pt.length(); i++) chk ^= (byte)pt[i];
+  out64[3] = chk;
+  memcpy(out64 + 4, iv, 16);
+  mbedtls_aes_context ctx;
+  mbedtls_aes_init(&ctx);
+  mbedtls_aes_setkey_enc(&ctx, key, 128);
+  int rc = mbedtls_aes_crypt_ctr(&ctx, pt.length(), &off, nonce, stream, (const unsigned char*)pt.c_str(), out64 + 20);
+  mbedtls_aes_free(&ctx);
+  return rc == 0;
+}
+
+bool parseWifiCard(const byte* raw, String& ssid, String& pass) {
+  if (raw[0] != WF_MAGIC0 || raw[1] != WF_MAGIC1) return false;
+  int len = raw[2];
+  if (len < 2 || len > 44) return false;
+  byte key[16];
+  wifiKey(key);
+  byte nonce[16], stream[16];
+  memcpy(nonce, raw + 4, 16);
+  size_t off = 0;
+  byte plain[48];
+  memset(plain, 0, sizeof(plain));
+  mbedtls_aes_context ctx;
+  mbedtls_aes_init(&ctx);
+  mbedtls_aes_setkey_enc(&ctx, key, 128);
+  int rc = mbedtls_aes_crypt_ctr(&ctx, len, &off, nonce, stream, raw + 20, plain);
+  mbedtls_aes_free(&ctx);
+  if (rc != 0) return false;
+  byte chk = 0;
+  for (int i = 0; i < len; i++) chk ^= plain[i];
+  if (chk != raw[3]) return false;
+  String pt;
+  for (int i = 0; i < len; i++) pt += (char)plain[i];
+  int nl = pt.indexOf('\n');
+  if (nl < 1) return false;
+  ssid = pt.substring(0, nl);
+  pass = pt.substring(nl + 1);
+  return true;
+}
+
+bool pollCard(String& uid) {
+  if (!mfrc522.PICC_IsNewCardPresent()) return false;
+  if (!mfrc522.PICC_ReadCardSerial()) return false;
+  uid = uidHex();
+  return true;
+}
+void endCard() { mfrc522.PICC_HaltA(); mfrc522.PCD_StopCrypto1(); }
+
+void rfidHealthCheck() {
+  byte v = mfrc522.PCD_ReadRegister(MFRC522::VersionReg);
+  if (v == 0x00 || v == 0xFF) {
+    Serial.println("[RFID] reader not responding - re-init");
+    mfrc522.PCD_Init();
+    mfrc522.PCD_SetAntennaGain(mfrc522.RxGain_max);
+    v = mfrc522.PCD_ReadRegister(MFRC522::VersionReg);
+  }
+  rfidOk = !(v == 0x00 || v == 0xFF);
+}
+
+// ========================= WEBSOCKET OUT =========================
+void wsSend(uint8_t num, const String& s) { webSocket.sendTXT(num, s.c_str(), s.length()); }
+
+void wsBroadcast(const String& s) {
+  for (uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++)
+    if (wsAuthed[i] && webSocket.clientIsConnected(i)) wsSend(i, s);
+}
+
+String buildStatus() {
+  int present = 0, complete = 0;
+  if (ensureTodayNow()) {
+    for (int i = 0; i < memberCount; i++) {
+      if (today[i].sessions > 0) { present++; if (!today[i].open) complete++; }
+    }
+  }
+  String s = "{\"type\":\"status\"";
+  s += ",\"freeHeap\":" + String(ESP.getFreeHeap());
+  s += ",\"uptime\":" + String(millis() / 1000);
+  s += String(",\"wifiStatus\":\"") + (wifiUp ? "Connected" : "Disconnected") + "\"";
+  s += ",\"wifiRSSI\":" + String(wifiUp ? WiFi.RSSI() : 0);
+  s += ",\"currentTime\":\"" + timeIST() + "\"";
+  s += ",\"currentDate\":\"" + dateIST() + "\"";
+  s += ",\"fullDateTime\":\"" + jEsc(fullIST()) + "\"";
+  s += String(",\"mode\":\"") + (wifiUp ? "Online with Web Interface" : "OFFLINE MODE - Local Storage") + "\"";
+  s += ",\"totalMembers\":" + String(memberCount);
+  s += ",\"todayAttendance\":" + String(present);
+  s += ",\"todayComplete\":" + String(complete);
+  s += ",\"todayIncomplete\":" + String(present - complete);
+  s += ",\"todayAbsent\":" + String(memberCount - present);
+  s += ",\"offlineDataCount\":" + String((int)queueCount);
+  s += String(",\"systemMode\":\"") + (wifiUp ? "ONLINE" : "OFFLINE") + "\"";
+  s += String(",\"timeValid\":") + (timeValid() ? "true" : "false");
+  s += String(",\"rfidOk\":") + (rfidOk ? "true" : "false");
+  s += "}";
+  return s;
+}
+
+String buildMembers() {
+  String s;
+  s.reserve(memberCount * 140 + 100);
+  s = "{\"type\":\"members\",\"data\":[";
+  for (int i = 0; i < memberCount; i++) {
+    if (i) s += ",";
+    s += "{\"id\":\"" + jEsc(members[i].id) + "\",\"name\":\"" + jEsc(members[i].name) + "\",\"branch\":\"" +
+         jEsc(members[i].branch) + "\",\"year\":\"" + jEsc(members[i].year) + "\",\"card_bound\":" +
+         (members[i].uid[0] ? "true" : "false") + "}";
+  }
+  s += "],\"timestamp\":\"" + timeIST() + "\"}";
+  return s;
+}
+
+void collectSessions(const String& date, uint32_t* ses, uint8_t* sn) {
+  memset(ses, 0, sizeof(uint32_t) * MAX_MEMBERS * MAX_SESSIONS * 2);
+  memset(sn, 0, MAX_MEMBERS);
+  Lock l;
+  File f = LittleFS.open(evPath(date), "r");
+  if (!f) return;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() < 5) continue;
+    String p[3];
+    if (splitPipe(line, p, 3) < 3) continue;
+    int idx = findMemberById(p[1].c_str());
+    if (idx < 0) continue;
+    uint32_t t = strtoul(p[0].c_str(), NULL, 10);
+    char type = p[2].length() ? p[2][0] : 0;
+    uint32_t* base = ses + (size_t)idx * MAX_SESSIONS * 2;
+    if (type == 'I') {
+      if (sn[idx] > 0 && base[(sn[idx] - 1) * 2 + 1] == 0) continue;
+      if (sn[idx] < MAX_SESSIONS) { base[sn[idx] * 2] = t; base[sn[idx] * 2 + 1] = 0; sn[idx]++; }
+    } else if (type == 'O' || type == 'X') {
+      if (sn[idx] > 0 && base[(sn[idx] - 1) * 2 + 1] == 0) base[(sn[idx] - 1) * 2 + 1] = t;
+    }
+  }
+  f.close();
+}
+
+void sendAttendance(uint8_t num, String date) {
+  if (!date.length()) {
+    if (!timeValid()) { wsSend(num, jMsg("error", "Time not set")); return; }
+    date = dateIso(time(nullptr));
+  }
+  if (!validDate(date)) { wsSend(num, jMsg("error", "Invalid date")); return; }
+
+  DayState* st = nullptr;
+  bool tmp = false, isToday = false;
+  if (ensureTodayNow() && date == todayDate) { st = today; isToday = true; }
+  else {
+    st = (DayState*)malloc(sizeof(DayState) * MAX_MEMBERS);
+    if (!st) { wsSend(num, jMsg("error", "Out of memory")); return; }
+    tmp = true;
+    computeDay(date, st);
+  }
+
+  uint32_t* ses = (uint32_t*)malloc(sizeof(uint32_t) * MAX_MEMBERS * MAX_SESSIONS * 2);
+  uint8_t* sn = (uint8_t*)malloc(MAX_MEMBERS);
+  bool haveSes = (ses != nullptr && sn != nullptr);
+  if (haveSes) collectSessions(date, ses, sn);
+
+  size_t need = 400 + (size_t)memberCount * 320;
+  if (haveSes) for (int i = 0; i < memberCount; i++) need += (size_t)sn[i] * 44;
+
+  String out;
+  if (!out.reserve(need)) {
+    if (tmp) free(st);
+    if (ses) free(ses);
+    if (sn) free(sn);
+    wsSend(num, jMsg("error", "Out of memory"));
+    return;
+  }
+  out = "{\"type\":\"attendance\",\"date\":\"";
+  out += date;
+  out += "\",\"is_today\":";
+  out += isToday ? "true" : "false";
+  out += ",\"now\":\"";
+  out += timeValid() ? hms(time(nullptr)) : String("");
+  out += "\",\"timestamp\":\"" + timeIST() + "\",\"data\":[";
+
+  for (int i = 0; i < memberCount; i++) {
+    DayState& d = st[i];
+    bool pres = d.sessions > 0;
+    bool complete = pres && !d.open;
+    String dur = !pres ? String("-") : (d.open ? String("In progress") : fmtDur(d.total));
+    if (i) out += ",";
+    out += "{\"id\":\"" + jEsc(members[i].id) + "\",\"name\":\"" + jEsc(members[i].name) + "\",\"branch\":\"" +
+           jEsc(members[i].branch) + "\",\"year\":\"" + jEsc(members[i].year) + "\",\"in_time\":\"";
+    out += pres ? hms(d.firstIn) : String("");
+    out += "\",\"out_time\":\"";
+    out += complete ? hms(d.lastEvent) : String("");
+    out += "\",\"status\":\"";
+    out += pres ? "Present" : "Absent";
+    out += "\",\"duration\":\"" + dur + "\",\"is_complete\":";
+    out += complete ? "true" : "false";
+    out += ",\"sessions\":" + String(d.sessions) + ",\"total_sec\":" + String(d.total) + ",\"open_since\":\"";
+    out += d.open ? hms(d.openSince) : String("");
+    out += "\",\"sessions_list\":[";
+    if (haveSes && pres) {
+      for (int k = 0; k < sn[i]; k++) {
+        uint32_t ta = ses[((size_t)i * MAX_SESSIONS + k) * 2];
+        uint32_t tb = ses[((size_t)i * MAX_SESSIONS + k) * 2 + 1];
+        if (k) out += ",";
+        out += "{\"in\":\"" + hms(ta) + "\",\"out\":\"";
+        out += tb ? hms(tb) : String("");
+        out += "\"}";
+      }
+    }
+    out += "]}";
+  }
+  out += "]}";
+  if (tmp) free(st);
+  if (ses) free(ses);
+  if (sn) free(sn);
+  wsSend(num, out);
+}
+
+void sendTime(uint8_t num) {
+  wsSend(num, String("{\"type\":\"time_sync\",\"time\":\"") + timeIST() + "\",\"date\":\"" + dateIST() +
+              "\",\"fullDateTime\":\"" + jEsc(fullIST()) + "\",\"timestamp\":" + String(millis()) + "}");
+}
+
+void sendInitial(uint8_t num) {
+  wsSend(num, buildStatus());
+  wsSend(num, buildMembers());
+  sendAttendance(num, "");
+  sendTime(num);
+  sendAdminState(num);
+}
+
+void notifyCard(int idx, bool isOut) {
+  DayState& d = today[idx];
+  bool complete = d.sessions > 0 && !d.open;
+  String s = String("{\"type\":\"card_scanned\",\"action\":\"") + (isOut ? "OUT" : "IN") + "\",\"id\":\"" +
+             jEsc(members[idx].id) + "\",\"name\":\"" + jEsc(members[idx].name) + "\",\"branch\":\"" +
+             jEsc(members[idx].branch) + "\",\"time\":\"" + timeIST() + "\",\"status\":\"success\",\"mode\":\"" +
+             (wifiUp ? "online" : "offline") + "\",\"duration\":\"" +
+             (complete ? fmtDur(d.total) : String("In progress")) + "\",\"is_complete\":" + (complete ? "true" : "false") +
+             ",\"in_time\":\"" + hms(d.firstIn) + "\",\"out_time\":\"" + (complete ? hms(d.lastEvent) : String("")) + "\"}";
+  wsBroadcast(s);
+  if (!wifiUp) {
+    wsBroadcast(String("{\"type\":\"offline_data_stored\",\"name\":\"") + jEsc(members[idx].name) +
+                "\",\"action\":\"" + (isOut ? "OUT" : "IN") + "\",\"offline_count\":" + String((int)queueCount) +
+                ",\"timestamp\":\"" + timeIST() + "\"}");
+  }
+}
+
+// ========================= CARD SCAN PROCESSING =========================
+void processCard(const String& uid, const String& cardData) {
+  int idx = -1;
+  bool mismatch = false;
+
+  if (cardData.length()) {
+    String p[4];
+    if (splitPipe(cardData, p, 4) == 4) {
+      p[0].trim();
+      idx = findMemberById(p[0].c_str());
+      if (idx >= 0) {
+        if (members[idx].uid[0] == 0) {              // pehli baar: card UID bind kar do
+          copyStr(members[idx].uid, sizeof(members[idx].uid), uid);
+          saveMembers();
+          Serial.println("[CARD] UID bound to " + String(members[idx].id));
+        } else if (!uid.equals(members[idx].uid)) {   // data same, UID alag => clone / fake card
+          mismatch = true;
+        }
+      }
+    }
+  }
+  if (idx < 0 && !mismatch) idx = findMemberByUid(uid);
+
+  if (mismatch) {
+    Serial.println("[CARD] UID mismatch - rejected: " + uid);
+    showMsg("Card Mismatch", "Not allowed", 2500);
+    beepError();
+    wsBroadcast(jMsg("card_rejected", "UID mismatch (possible cloned card)"));
+    return;
+  }
+  if (idx < 0) {
+    Serial.println("[CARD] Not registered: " + uid);
+    showMsg("Card Not", "Registered", 2500);
+    beepError();
+    wsBroadcast(jMsg("card_rejected", "Card not registered: " + uid));
+    return;
+  }
+  if (!timeValid()) {
+    showMsg("Time Not Set", "Wait for sync", 2500);
+    beepError();
+    return;
+  }
+
+  time_t now = time(nullptr);
+  ensureToday(now);
+  DayState& ds = today[idx];
+  String name = members[idx].name;
+
+  if (ds.sessions > 0 && (now - (time_t)ds.lastEvent) < MIN_GAP_SEC) {
+    showMsg("Already Scanned", name, 1800);
+    beepComplete();
+    return;
+  }
+
+  bool isOut = ds.open;
+  char type = isOut ? 'O' : 'I';
+  if (!appendEvent(todayDate, now, members[idx].id, type)) {
+    showMsg("Storage Error", "Tell admin", 3000);
+    beepError();
+    return;
+  }
+  applyEvent(ds, (uint32_t)now, type);
+  queuePush(todayDate, members[idx].id, (!isOut && ds.sessions == 1) ? 1 : 0);
+
+  Serial.printf("[SCAN] %s %s (%s) %s\n", isOut ? "OUT" : "IN ", members[idx].id, name.c_str(), hms(now).c_str());
+  showMsg(isOut ? "Thank You!" : "Welcome!", name, 3000);
+  {
+    GamRec g;
+    if (isOut) setFollow("Time in lab", fmtDur(ds.total), 2500);
+    else if (gamGet(members[idx].id, g))
+      setFollow("Lvl" + String(g.level) + " " + String(g.levelName), "Cr" + String(g.credits) + " #" + String(g.rank) + " " + String(g.streak) + "d", 2500);
+  }
+  if (isOut) beepOut(); else beepIn();
+  notifyCard(idx, isOut);
+}
+
+void handleScan() {
+  static uint32_t lastScanMs = 0;
+  String uid;
+  if (!pollCard(uid)) return;
+  if (millis() - lastScanMs < 1200) { endCard(); return; }
+  lastScanMs = millis();
+  bool classic = isClassic();
+  byte raw[64];
+  memset(raw, 0, sizeof(raw));
+  bool rawOk = false;
+  if (classic) rawOk = prepareCard(ALLOW_DEFAULT_KEY_CARDS) && readCardRaw(raw);
+  bool secured = rawOk && !curKeyIsDefault;
+  endCard();
+
+  // 1) WiFi card: sirf wahi chalta hai jo hamari private key se secure ho
+  if (rawOk && raw[0] == WF_MAGIC0 && raw[1] == WF_MAGIC1) {
+    if (secured) processWifiCard(raw);
+    else { showMsg("Invalid Card", "Not secured", 2500); beepError(); }
+    return;
+  }
+
+  // 2) Admin card: registered UID + private key + data "ADM|name" teeno match hone chahiye (clone se bachav)
+  int ai = findAdminByUid(uid);
+  if (ai >= 0) {
+    if (secured && rawToText(raw).startsWith("ADM|")) onAdminTap(ai);
+    else {
+      showMsg("Admin card", "Invalid / cloned", 2500);
+      beepError();
+      wsBroadcast(jMsg("card_rejected", "Admin card failed the key check (possible clone)"));
+    }
+    return;
+  }
+
+#if !ALLOW_DEFAULT_KEY_CARDS
+  if (classic && !rawOk) { showMsg("Invalid Card", "Key mismatch", 2500); beepError(); return; }
+#endif
+  processCard(uid, rawOk ? rawToText(raw) : String(""));
+}
+
+// ========================= JOBS (background HTTP) =========================
+bool submitJob(int kind, const String& in1) {
+  if (jobReq != JOB_NONE || jobBusy || jobDone) return false;
+  { Lock l; jobIn1 = in1; jobOut = ""; }
+  jobReq = kind;
+  return true;
+}
+
+// ========================= ADMIN SYSTEM =========================
+/*
+ * Admin card = secured MIFARE card jisme "ADM|naam" likha hai, aur uska UID /admins.csv me registered hai.
+ * Dashboard me editing (members, cards, settings, restart, credits ...) tabhi chalti hai jab us browser ne
+ * "Unlock admin" dabaya ho aur admin card device pe tap hua ho (10 min ka session).
+ * Jab tak ek bhi admin card registered nahi hai, system "open mode" me hai (pehla setup).
+ */
+void loadAdmins() {
+  Lock l;
+  adminCount = 0;
+  File f = LittleFS.open(ADMIN_FILE, "r");
+  if (!f) return;
+  while (f.available() && adminCount < MAX_ADMINS) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (!line.length()) continue;
+    String p[2];
+    if (splitPipe(line, p, 2) < 2 || !p[0].length()) continue;
+    copyStr(admins[adminCount].uid, sizeof(admins[adminCount].uid), p[0]);
+    copyStr(admins[adminCount].name, sizeof(admins[adminCount].name), p[1]);
+    adminCount++;
+  }
+  f.close();
+}
+
+bool saveAdmins() {
+  Lock l;
+  if (adminCount == 0) { LittleFS.remove(ADMIN_FILE); return true; }
+  File f = LittleFS.open(TMP_FILE, "w");
+  if (!f) return false;
+  bool ok = true;
+  for (int i = 0; i < adminCount; i++) {
+    String line = String(admins[i].uid) + "|" + admins[i].name + "\n";
+    ok &= (f.print(line) == line.length());
+  }
+  f.close();
+  if (!ok) { LittleFS.remove(TMP_FILE); return false; }
+  return atomicReplace(TMP_FILE, ADMIN_FILE);
+}
+
+int findAdminByUid(const String& uid) {
+  for (int i = 0; i < adminCount; i++) if (uid.equals(admins[i].uid)) return i;
+  return -1;
+}
+
+bool addAdminRecord(const String& uid, const String& name) {
+  Lock l;
+  if (adminCount >= MAX_ADMINS) return false;
+  copyStr(admins[adminCount].uid, sizeof(admins[adminCount].uid), uid);
+  copyStr(admins[adminCount].name, sizeof(admins[adminCount].name), name);
+  adminCount++;
+  if (!saveAdmins()) { adminCount--; return false; }
+  return true;
+}
+
+bool removeAdminByName(const String& name) {
+  Lock l;
+  if (adminCount <= 1) return false;            // aakhri admin dashboard se hata nahi sakte (serial: admin_clear)
+  for (int i = 0; i < adminCount; i++) {
+    if (name.equals(admins[i].name)) {
+      for (int j = i; j < adminCount - 1; j++) admins[j] = admins[j + 1];
+      adminCount--;
+      return saveAdmins();
+    }
+  }
+  return false;
+}
+
+bool isAdminClient(uint8_t num) {
+  if (adminCount == 0) return true;               // open mode
+  if (num >= WEBSOCKETS_SERVER_CLIENT_MAX) return false;
+  return adminSess[num] && (int32_t)(adminSessUntil[num] - millis()) > 0;
+}
+
+void sendAdminState(uint8_t num) {
+  bool unlocked = isAdminClient(num);
+  long left = 0;
+  if (adminCount > 0 && unlocked) left = (long)((int32_t)(adminSessUntil[num] - millis()) / 1000);
+  String s = String("{\"type\":\"admin_state\",\"unlocked\":") + (unlocked ? "true" : "false") +
+             ",\"open_mode\":" + (adminCount == 0 ? "true" : "false") + ",\"admins\":" + String(adminCount) +
+             ",\"seconds_left\":" + String(left) + ",\"name\":\"" +
+             jEsc(adminCount > 0 && num < WEBSOCKETS_SERVER_CLIENT_MAX ? adminNameOf[num] : String("")) + "\",\"admin_list\":[";
+  for (int i = 0; i < adminCount; i++) {
+    if (i) s += ",";
+    s += "\"" + jEsc(admins[i].name) + "\"";
+  }
+  s += "]}";
+  wsSend(num, s);
+}
+
+void grantAdmin(uint8_t num, const String& name) {
+  adminSess[num] = true;
+  adminSessUntil[num] = millis() + ADMIN_SESSION_MS;
+  adminNameOf[num] = name;
+  showMsg("Admin Unlocked", name, 2500);
+  beepSuccess();
+  sendAdminState(num);
+  wsSend(num, jMsg("admin_unlocked", "Admin unlocked: " + name));
+}
+
+void onAdminTap(int ai) {
+  String nm = admins[ai].name;
+  if (unlockReqClient >= 0 && (int32_t)(unlockReqUntil - millis()) > 0 && webSocket.clientIsConnected((uint8_t)unlockReqClient)) {
+    grantAdmin((uint8_t)unlockReqClient, nm);
+    unlockReqClient = -1;
+  } else {
+    adminTapUntil = millis() + ADMIN_TAP_WINDOW_MS;
+    adminTapName = nm;
+    showMsg("Admin: " + nm, "Now Unlock in app", 3000);
+    beep(1, 150, 0);
+  }
+}
+
+void requestUnlock(uint8_t num) {
+  if (adminCount == 0) { sendAdminState(num); return; }
+  if ((int32_t)(adminTapUntil - millis()) > 0) {      // admin ne pehle hi card tap kar diya tha
+    grantAdmin(num, adminTapName);
+    adminTapUntil = 0;
+    return;
+  }
+  unlockReqClient = num;
+  unlockReqUntil = millis() + ADMIN_TAP_WINDOW_MS;
+  showMsg("Admin Unlock", "Tap admin card", 5000);
+  wsSend(num, jMsg("admin_waiting", "Tap your admin card on the reader (60 s)"));
+}
+
+void adminTick() {
+  static uint32_t last = 0;
+  if (millis() - last < 1000) return;
+  last = millis();
+  for (uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++) {
+    if (adminSess[i] && (int32_t)(adminSessUntil[i] - millis()) <= 0) {
+      adminSess[i] = false;
+      if (webSocket.clientIsConnected(i)) {
+        sendAdminState(i);
+        wsSend(i, jMsg("admin_locked", "Admin session expired"));
+      }
+    }
+  }
+  if (unlockReqClient >= 0 && (int32_t)(unlockReqUntil - millis()) <= 0) {
+    if (webSocket.clientIsConnected((uint8_t)unlockReqClient)) wsSend((uint8_t)unlockReqClient, jMsg("error", "Admin unlock timed out"));
+    unlockReqClient = -1;
+  }
+}
+
+bool needsAdmin(const String& a) {
+  static const char* L[] = { "add_member", "delete_member", "smart_write", "bind_card", "secure_card", "cancel_write",
+                             "backup_now", "restore_members", "maintenance", "clear_offline", "restart",
+                             "change_wifi_network", "update_all_google_sheet_urls", "admin_add_card", "admin_remove",
+                             "wifi_card_write", "award_credits" };
+  for (size_t i = 0; i < sizeof(L) / sizeof(L[0]); i++) if (a == L[i]) return true;
+  return false;
+}
+
+void startAdminCard(const String& name) {
+  String n = cleanField(name);
+  if (!n.length() || n.length() >= sizeof(Admin::name) || n.length() > 40) { wsBroadcast(jMsg("card_write_failed", "Invalid admin name")); return; }
+  if (adminCount >= MAX_ADMINS) { wsBroadcast(jMsg("card_write_failed", "Admin limit reached")); return; }
+  pName = n;
+  pendMode = PEND_ADMIN;
+  pStart = millis();
+  showMsg("Admin Card Mode", "Place card now..", (uint32_t)CARD_WAIT_MS);
+  wsBroadcast(String("{\"type\":\"card_write_waiting\",\"message\":\"Place the NEW admin card on the reader\",\"timeout\":60,\"student_name\":\"") +
+              jEsc(n) + "\"}");
+}
+
+// ========================= WIFI NETWORKS (multi) + WIFI CARDS =========================
+void loadNets() {
+  static const char* ks[MAX_NETS] = { "ssid", "ssid1", "ssid2" };
+  static const char* kp[MAX_NETS] = { "password", "pass1", "pass2" };
+  prefs.begin("wifi", true);
+  netCount = 0;
+  for (int i = 0; i < MAX_NETS; i++) {
+    String sid = prefs.getString(ks[i], "");
+    if (sid.length()) {
+      netSsid[netCount] = sid;
+      netPass[netCount] = prefs.getString(kp[i], "");
+      netCount++;
+    }
+  }
+  prefs.end();
+  hasCreds = netCount > 0;
+}
+
+void saveNets() {
+  static const char* ks[MAX_NETS] = { "ssid", "ssid1", "ssid2" };
+  static const char* kp[MAX_NETS] = { "password", "pass1", "pass2" };
+  prefs.begin("wifi", false);
+  for (int i = 0; i < MAX_NETS; i++) {
+    if (i < netCount) { prefs.putString(ks[i], netSsid[i]); prefs.putString(kp[i], netPass[i]); }
+    else { prefs.remove(ks[i]); prefs.remove(kp[i]); }
+  }
+  prefs.end();
+}
+
+// naya / update hua network sabse aage (primary) aata hai, baaki peeche, max MAX_NETS
+void addNetwork(const String& ssid, const String& pass) {
+  loadNets();
+  String ns[MAX_NETS], np[MAX_NETS];
+  int n = 0;
+  ns[n] = ssid; np[n] = pass; n++;
+  for (int i = 0; i < netCount && n < MAX_NETS; i++) {
+    if (netSsid[i] == ssid) continue;
+    ns[n] = netSsid[i]; np[n] = netPass[i]; n++;
+  }
+  for (int i = 0; i < n; i++) { netSsid[i] = ns[i]; netPass[i] = np[i]; }
+  netCount = n;
+  netIdx = 0;
+  hasCreds = true;
+  saveNets();
+}
+
+void processWifiCard(const byte* raw) {
+  String ssid, pass;
+  if (!parseWifiCard(raw, ssid, pass)) { showMsg("Bad WiFi card", "Cannot decrypt", 2500); beepError(); return; }
+  addNetwork(ssid, pass);
+  WiFi.disconnect(false);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  showMsg("WiFi card", ssid, 3000);
+  beepSuccess();
+  Serial.println("[WIFI CARD] joining " + ssid);
+  wsBroadcast(jMsg("wifi_card_used", "WiFi card scanned: joining " + ssid));
+}
+
+void startWifiCard(const String& ssid, const String& pass) {
+  byte probe[64];
+  if (!ssid.length() || ssid.length() + 1 + pass.length() > 44) {
+    wsBroadcast(jMsg("card_write_failed", "SSID + password must be at most 43 characters together"));
+    return;
+  }
+  (void)probe;
+  pName = ssid;
+  pBranch = pass;
+  pendMode = PEND_WIFI;
+  pStart = millis();
+  showMsg("WiFi Card Mode", "Place card now..", (uint32_t)CARD_WAIT_MS);
+  wsBroadcast(String("{\"type\":\"card_write_waiting\",\"message\":\"Place a blank/spare card to write the WiFi card\",\"timeout\":60,\"student_name\":\"\"}"));
+}
+
+// ========================= GAMIFICATION (stats cache + award) =========================
+void gamUpdate(const char* id, int credits, int rank, int streak, int level, const String& lname) {
+  Lock l;
+  int k = -1;
+  for (int i = 0; i < gamN; i++) if (strcmp(gamRecs[i].id, id) == 0) { k = i; break; }
+  if (k < 0) {
+    if (gamN >= MAX_MEMBERS) return;
+    k = gamN++;
+    copyStr(gamRecs[k].id, sizeof(gamRecs[k].id), String(id));
+  }
+  gamRecs[k].credits = credits;
+  gamRecs[k].rank = (uint16_t)rank;
+  gamRecs[k].streak = (uint16_t)streak;
+  gamRecs[k].level = (uint8_t)level;
+  copyStr(gamRecs[k].levelName, sizeof(gamRecs[k].levelName), lname);
+}
+
+bool gamGet(const char* id, GamRec& out) {
+  Lock l;
+  for (int i = 0; i < gamN; i++) if (strcmp(gamRecs[i].id, id) == 0) { out = gamRecs[i]; return true; }
+  return false;
+}
+
+void setFollow(const String& a, const String& b, uint32_t ms) {
+  fL1 = asciiOnly(a);
+  fL2 = asciiOnly(b);
+  fMs = ms;
+}
+
+bool startAward(const String& id, const String& project, int credits, const String& note, const String& by, String& err) {
+  int idx = findMemberById(id.c_str());
+  if (idx < 0) { err = "Member not found"; return false; }
+  if (credits == 0 || credits < -500 || credits > 500) { err = "Credits must be between -500 and 500 (not 0)"; return false; }
+  if (!cleanField(project).length()) { err = "Project / reason is required"; return false; }
+  if (!wifiUp || !getSheetUrl().startsWith("https://")) { err = "Device is offline or Sheet URL is not set"; return false; }
+  String url = sheetBase("award") + "&id=" + urlEnc(id) + "&name=" + urlEnc(members[idx].name) +
+               "&project=" + urlEnc(cleanField(project)) + "&credits=" + String(credits) +
+               "&note=" + urlEnc(cleanField(note)) + "&by=" + urlEnc(by);
+  if (!submitJob(JOB_AWARD, url)) { err = "Busy, try again in a few seconds"; return false; }
+  awardName = members[idx].name;
+  return true;
+}
+
+// ========================= BACKUP / RESTORE =========================
+bool startBackup() {
+  if (!timeValid() || !wifiUp || !getSheetUrl().startsWith("https://")) return false;
+  time_t now = time(nullptr);
+  bkStamp = dateIso(now);
+  return submitJob(JOB_BACKUP, dateIso(now - 86400));
+}
+
+bool startRestore() {
+  if (!wifiUp || !getSheetUrl().startsWith("https://")) return false;
+  return submitJob(JOB_RESTORE, "");
+}
+
+int applyRestore(const String& csv) {
+  int added = 0;
+  Lock l;
+  int p = 0;
+  while (p < (int)csv.length()) {
+    int e = csv.indexOf('\n', p);
+    if (e < 0) e = csv.length();
+    String line = csv.substring(p, e);
+    p = e + 1;
+    line.trim();
+    if (!line.length()) continue;
+    String f[5];
+    int n = splitPipe(line, f, 5);
+    if (n < 4 || !f[0].length() || memberCount >= MAX_MEMBERS) continue;
+    if (findMemberById(f[0].c_str()) >= 0) continue;     // sirf missing members jodte hain (merge)
+    Member& m = members[memberCount];
+    copyStr(m.id, sizeof(m.id), f[0]);
+    copyStr(m.name, sizeof(m.name), f[1]);
+    copyStr(m.branch, sizeof(m.branch), f[2]);
+    copyStr(m.year, sizeof(m.year), f[3]);
+    String u = (n >= 5) ? f[4] : String("");
+    u.trim(); u.toUpperCase();
+    copyStr(m.uid, sizeof(m.uid), u);
+    memberCount++;
+    added++;
+  }
+  if (added) { saveMembers(); todayDate = ""; }
+  return added;
+}
+
+void jobTick() {
+  if (!jobDone) return;
+  int kind = jobKindDone;
+  bool ok = jobOk;
+  String out;
+  { Lock l; out = jobOut; jobOut = ""; }
+  jobDone = false;
+  out.trim();
+
+  if (kind == JOB_AWARD) {
+    if (ok && out.startsWith("OK")) {
+      showMsg("Credits Awarded", awardName, 3000);
+      beepSuccess();
+      wsBroadcast(jMsg("credits_awarded", "Credits awarded to " + awardName));
+    } else if (ok && out.startsWith("ERR|")) {
+      wsBroadcast(jMsg("error", out.substring(4)));
+    } else {
+      wsBroadcast(jMsg("error", "Could not reach Google Sheet"));
+    }
+  } else if (kind == JOB_BACKUP) {
+    if (ok) {
+      bkDone = bkStamp;
+      prefs.begin("state", false);
+      prefs.putString("bk_done", bkDone);
+      prefs.end();
+      Serial.println("[BACKUP] done for " + bkStamp);
+    } else Serial.println("[BACKUP] failed - will retry");
+    wsBroadcast(jMsg(ok ? "backup_done" : "backup_failed", ok ? "Backup saved to Google Sheet" : "Backup failed"));
+  } else if (kind == JOB_RESTORE) {
+    if (ok && !out.startsWith("ERR|")) {
+      int n = applyRestore(out);
+      Serial.printf("[RESTORE] %d members added\n", n);
+      wsBroadcast(jMsg("restore_done", String(n) + " members restored"));
+      wsBroadcast(buildMembers());
+    } else wsBroadcast(jMsg("restore_failed", "Restore failed / no backup found"));
+  }
+}
+
+void backupTick() {
+  static uint32_t last = 0, lastTry = 0;
+  if (millis() - last < 30000UL) return;
+  last = millis();
+  if (!wifiUp || !timeValid() || !getSheetUrl().startsWith("https://")) return;
+  time_t now = time(nullptr);
+  struct tm tm;
+  localtime_r(&now, &tm);
+  if (tm.tm_hour * 60 + tm.tm_min < BACKUP_AFTER_MIN) return;
+  if (bkDone == dateIso(now)) return;
+  if (lastTry && millis() - lastTry < 900000UL) return;
+  if (startBackup()) lastTry = millis();
+}
+
+// ========================= SMART CARD WRITE / BIND =========================
+void pendFail(const String& msg) {
+  pendMode = PEND_NONE;
+  showMsg("Card Error", msg, 3000);
+  beepError();
+  wsBroadcast(jMsg("card_write_failed", msg));
+}
+
+void startSmartCardWrite(String id, String name, String branch, String year) {
+  id = cleanField(id); name = cleanField(name); branch = cleanField(branch); year = cleanField(year);
+  if (!id.length() || !name.length()) { wsBroadcast(jMsg("card_write_failed", "ID and Name required")); return; }
+  String data = id + "|" + name + "|" + branch + "|" + year;
+  if (data.length() > 64) { wsBroadcast(jMsg("card_write_failed", "Data too long for card (max 64 bytes)")); return; }
+  if (id.length() >= sizeof(Member::id) || name.length() >= sizeof(Member::name) ||
+      branch.length() >= sizeof(Member::branch) || year.length() >= sizeof(Member::year)) {
+    wsBroadcast(jMsg("card_write_failed", "Field too long")); return;
+  }
+  if (findMemberById(id.c_str()) >= 0) { wsBroadcast(jMsg("card_write_failed", "Member with this ID already exists")); return; }
+  if (memberCount >= MAX_MEMBERS) { wsBroadcast(jMsg("card_write_failed", "Member limit reached")); return; }
+
+  pId = id; pName = name; pBranch = branch; pYear = year;
+  pendMode = PEND_WRITE;
+  pStart = millis();
+  showMsg("Card Write Mode", "Place card now..", (uint32_t)CARD_WAIT_MS);
+  wsBroadcast(String("{\"type\":\"card_write_waiting\",\"message\":\"Place RFID card on reader\",\"timeout\":60,\"student_name\":\"") +
+              jEsc(name) + "\"}");
+}
+
+void startBindCard(const String& id) {
+  if (findMemberById(id.c_str()) < 0) { wsBroadcast(jMsg("card_write_failed", "Member not found")); return; }
+  pId = id;
+  pendMode = PEND_BIND;
+  pStart = millis();
+  showMsg("Bind Card Mode", "Place card now..", (uint32_t)CARD_WAIT_MS);
+  wsBroadcast(String("{\"type\":\"card_write_waiting\",\"message\":\"Place card to link\",\"timeout\":60,\"student_name\":\"") +
+              jEsc(members[findMemberById(id.c_str())].name) + "\"}");
+}
+
+void startSecureCard() {
+  pendMode = PEND_SECURE;
+  pStart = millis();
+  showMsg("Secure Card Mode", "Place card now..", (uint32_t)CARD_WAIT_MS);
+  wsBroadcast(String("{\"type\":\"card_write_waiting\",\"message\":\"Place card to secure\",\"timeout\":60,\"student_name\":\"\"}"));
+}
+
+void handlePending() {
+  if (millis() - pStart > CARD_WAIT_MS) { pendFail("Timeout - no card detected"); return; }
+  String uid;
+  if (!pollCard(uid)) return;
+
+  int owner = findMemberByUid(uid);
+  bool isAdminCard = findAdminByUid(uid) >= 0;
+
+  if (pendMode == PEND_WRITE) {
+    if (!isClassic()) { endCard(); pendFail("Unsupported card type"); return; }
+    if (owner >= 0 || isAdminCard) { endCard(); pendFail("Card already belongs to someone else"); return; }
+    showMsg("Writing card", "Please wait.....", 5000);
+    String data = pId + "|" + pName + "|" + pBranch + "|" + pYear;
+    bool ok = prepareCard(true) && writeCardData(data);
+    endCard();
+    if (!ok) { pendFail("Write/verify failed - retry"); return; }
+    String err;
+    if (!addMemberRecord(pId, pName, pBranch, pYear, uid, err)) { pendFail(err); return; }
+    pendMode = PEND_NONE;
+    showMsg("Member Added!", "Card Complete", 2500);
+    beepSuccess();
+    wsBroadcast(String("{\"type\":\"card_write_success\",\"message\":\"Card written and member added successfully\",\"name\":\"") +
+                jEsc(pName) + "\",\"timestamp\":\"" + timeIST() + "\"}");
+    wsBroadcast(buildMembers());
+  } else if (pendMode == PEND_SECURE) {
+    if (!isClassic()) { endCard(); pendFail("Unsupported card type"); return; }
+    showMsg("Securing card", "Please wait.....", 5000);
+    bool ok = prepareCard(true) && secureTrailers() && verifySecured();
+    endCard();
+    if (!ok) { pendFail("Secure failed - retry"); return; }
+    pendMode = PEND_NONE;
+    showMsg("Card Secured!", "Key changed", 2500);
+    beepSuccess();
+    wsBroadcast(jMsg("card_write_success", "Card secured with private key"));
+  } else if (pendMode == PEND_BIND) {
+    endCard();
+    int idx = findMemberById(pId.c_str());
+    if (idx < 0) { pendFail("Member not found"); return; }
+    if ((owner >= 0 && owner != idx) || isAdminCard) { pendFail("Card already belongs to someone else"); return; }
+    copyStr(members[idx].uid, sizeof(members[idx].uid), uid);
+    if (!saveMembers()) { pendFail("Failed to save"); return; }
+    pendMode = PEND_NONE;
+    showMsg("Card Linked!", members[idx].name, 2500);
+    beepSuccess();
+    wsBroadcast(String("{\"type\":\"card_write_success\",\"message\":\"Card linked\",\"name\":\"") +
+                jEsc(members[idx].name) + "\",\"timestamp\":\"" + timeIST() + "\"}");
+    wsBroadcast(buildMembers());
+  } else if (pendMode == PEND_WIFI) {
+    if (!isClassic()) { endCard(); pendFail("Unsupported card type"); return; }
+    if (owner >= 0 || isAdminCard) { endCard(); pendFail("This card is already in use - use a spare card"); return; }
+    byte blk[64];
+    bool ok = buildWifiCard(pName, pBranch, blk);
+    showMsg("Writing WiFi card", "Please wait.....", 6000);
+    ok = ok && prepareCard(true) && writeRawSecured(blk);
+    endCard();
+    if (!ok) { pendFail("WiFi card write failed - retry"); return; }
+    pendMode = PEND_NONE;
+    pBranch = "";
+    showMsg("WiFi Card Ready", pName, 3000);
+    beepSuccess();
+    wsBroadcast(jMsg("card_write_success", "WiFi card written for network: " + pName));
+  } else if (pendMode == PEND_ADMIN) {
+    if (!isClassic()) { endCard(); pendFail("Unsupported card type"); return; }
+    if (owner >= 0 || isAdminCard) { endCard(); pendFail("Card already in use - use a spare card"); return; }
+    byte blk[64];
+    memset(blk, 0, sizeof(blk));
+    String data = "ADM|" + pName;
+    memcpy(blk, data.c_str(), data.length() > 63 ? 63 : data.length());
+    showMsg("Writing admin card", "Please wait.....", 6000);
+    bool ok = prepareCard(true) && writeRawSecured(blk);
+    endCard();
+    if (!ok) { pendFail("Admin card write failed - retry"); return; }
+    if (!addAdminRecord(uid, pName)) { pendFail("Could not save admin"); return; }
+    pendMode = PEND_NONE;
+    showMsg("Admin Card Ready", pName, 3000);
+    beepSuccess();
+    wsBroadcast(jMsg("card_write_success", "Admin card created for " + pName + ". Admin lock is now ACTIVE."));
+    for (uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++) if (webSocket.clientIsConnected(i)) sendAdminState(i);
+  }
+}
+
+// ========================= MAINTENANCE =========================
+void purgeOldLogs(int keepDays) {
+  if (!timeValid()) return;
+  String cutoff = dateIso(time(nullptr) - (time_t)keepDays * 86400);
+  String del[40];
+  int nd = 0;
+  {
+    Lock l;
+    File root = LittleFS.open("/");
+    if (!root) return;
+    File f = root.openNextFile();
+    while (f && nd < 40) {
+      String n = f.name();
+      if (n.startsWith("/")) n = n.substring(1);
+      if (n.startsWith("ev_") && n.endsWith(".log") && n.length() == 17) {
+        String d = n.substring(3, 13);
+        if (d < cutoff) del[nd++] = n;
+      }
+      f = root.openNextFile();
+    }
+    root.close();
+    for (int i = 0; i < nd; i++) LittleFS.remove("/" + del[i]);
+  }
+  if (nd) Serial.printf("[CLEAN] deleted %d old log files\n", nd);
+}
+
+void recoverPastDays() {
+  // Boot/power-cut ke baad pichle 3 din ke open sessions band kar do
+  time_t now = time(nullptr);
+  DayState* tmp = (DayState*)malloc(sizeof(DayState) * MAX_MEMBERS);
+  if (!tmp) return;
+  for (int k = 3; k >= 1; k--) {
+    String d = dateIso(now - (time_t)k * 86400);
+    bool exists;
+    { Lock l; exists = LittleFS.exists(evPath(d)); }
+    if (!exists) continue;
+    computeDay(d, tmp);
+    int n = closeOpenSessions(d, dateAt(d, AUTO_OUT_HOUR, AUTO_OUT_MIN), tmp);
+    if (n) Serial.printf("[AUTO] closed %d open sessions of %s\n", n, d.c_str());
+  }
+  free(tmp);
+}
+
+void autoCheckoutTick() {
+  static uint32_t last = 0;
+  static bool recovered = false;
+  if (millis() - last < 20000) return;
+  last = millis();
+  if (!timeValid()) return;
+
+  time_t now = time(nullptr);
+  if (!recovered) {
+    recovered = true;
+    recoverPastDays();
+    purgeOldLogs(LOG_KEEP_DAYS);
+  }
+  ensureToday(now);
+  struct tm tm;
+  localtime_r(&now, &tm);
+  if (tm.tm_hour * 60 + tm.tm_min >= AUTO_OUT_HOUR * 60 + AUTO_OUT_MIN && autoDoneDate != todayDate) {
+    autoDoneDate = todayDate;
+    int n = closeOpenSessions(todayDate, dateAt(todayDate, AUTO_OUT_HOUR, AUTO_OUT_MIN), today);
+    if (n) {
+      Serial.printf("[AUTO] %d auto check-outs\n", n);
+      wsBroadcast(jMsg("auto_checkout", String(n) + " members auto checked-out"));
+    }
+  }
+}
+
+void housekeepingTick() {
+  static uint32_t last = 0;
+  if (millis() - last < 600000UL) return;
+  last = millis();
+  purgeOldLogs(LOG_KEEP_DAYS);
+  size_t tot = LittleFS.totalBytes(), used = LittleFS.usedBytes();
+  if (tot > 0 && used * 100 / tot > 85) {
+    Serial.println("[FS] >85% full - purging logs older than 14 days");
+    purgeOldLogs(14);
+  }
+}
+
+void healthTick() {
+  static uint32_t last = 0;
+  if (millis() - last < 60000UL) return;
+  last = millis();
+  rfidHealthCheck();
+  if (ESP.getFreeHeap() < 20000) {
+    Serial.println("[HEALTH] heap critical - restarting (data safe on flash)");
+    delay(200);
+    ESP.restart();
+  }
+}
+
+void printHealth() {
+  Serial.println("===== HEALTH =====");
+  Serial.println("Time: " + fullIST() + (timeValid() ? "" : " (INVALID)"));
+  Serial.printf("WiFi: %s  RSSI: %d\n", wifiUp ? "UP" : "DOWN", wifiUp ? WiFi.RSSI() : 0);
+  Serial.printf("Heap free/min: %u / %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap());
+  Serial.printf("FS used: %u / %u\n", (unsigned)LittleFS.usedBytes(), (unsigned)LittleFS.totalBytes());
+  Serial.printf("Members: %d   Queue: %d   Synced since boot: %u\n", memberCount, (int)queueCount, (unsigned)syncedTotal);
+  Serial.printf("RFID: %s  Uptime: %lus\n", rfidOk ? "OK" : "ERROR", millis() / 1000);
+}
+
+// ========================= WIFI / PORTAL / TIME =========================
+void beginSta() {
+  loadNets();
+  netIdx = 0;
+  if (netCount > 0) WiFi.begin(netSsid[0].c_str(), netPass[0].c_str());
+}
+
+void startPortal() {
+  if (portalActive) return;
+  portalActive = true;
+  portalStart = millis();
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false);
+  delay(200);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  Serial.println("[PORTAL] http://192.168.4.1  SSID=" AP_SSID);
+  showMsg("WiFi Setup Mode", "192.168.4.1", 3000);
+  beep(2, 100, 100);
+}
+
+void stopPortal() {
+  portalActive = false;
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  beginSta();
+}
+
+void onWifiUp() {
+  Serial.println("[WIFI] connected, IP " + WiFi.localIP().toString());
+  configTime(19800, 0, NTP1, NTP2);
+#if ENABLE_OTA
+  if (!otaStarted) {
+    ArduinoOTA.setHostname("rfid");
+    ArduinoOTA.setPassword(OTA_PASSWORD);
+    ArduinoOTA.onStart([]() { showMsg("OTA Update", "Do not power off", 60000); });
+    ArduinoOTA.begin();
+    otaStarted = true;
+  }
+#else
+  MDNS.begin("rfid");
+#endif
+  MDNS.addService("http", "tcp", 80);
+  wsBroadcast(String("{\"type\":\"system_online\",\"message\":\"System back ONLINE - Syncing data\",\"offline_count\":") +
+              String((int)queueCount) + ",\"timestamp\":\"" + timeIST() + "\"}");
+}
+
+void wifiTick() {
+  static uint32_t lastChk = 0, lastRetry = 0;
+  if (millis() - lastChk < 1000) return;
+  lastChk = millis();
+  bool up = (WiFi.status() == WL_CONNECTED);
+  if (up && !wifiUp) { wifiUp = true; onWifiUp(); }
+  else if (!up && wifiUp) {
+    wifiUp = false;
+    Serial.println("[WIFI] disconnected - offline mode (scans continue)");
+    wsBroadcast(String("{\"type\":\"system_offline\",\"message\":\"System running in OFFLINE mode\",\"offline_count\":") +
+                String((int)queueCount) + ",\"timestamp\":\"" + timeIST() + "\"}");
+  }
+  if (!up && hasCreds && !portalActive && millis() - lastRetry > 20000UL) {
+    lastRetry = millis();
+    if (netCount > 1) {                       // saved networks me ek ke baad doosre ko try karo
+      netIdx = (netIdx + 1) % netCount;
+      WiFi.disconnect(false);
+      WiFi.begin(netSsid[netIdx].c_str(), netPass[netIdx].c_str());
+    } else WiFi.reconnect();
+  }
+  if (portalActive && hasCreds && millis() - portalStart > 600000UL) stopPortal();
+
+#if USE_DS3231
+  if (rtcOk && up && sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED && timeValid())
+    rtc.adjust(DateTime((uint32_t)time(nullptr)));
+#endif
+}
+
+void syncEventTick() {
+  static uint32_t lastBc = 0;
+  if (!syncEvent) return;
+  if (queueCount == 0 || millis() - lastBc > 5000) {
+    syncEvent = false;
+    lastBc = millis();
+    wsBroadcast(String("{\"type\":\"offline_sync_complete\",\"synced\":") + String((unsigned)syncedTotal) +
+                ",\"failed\":0,\"remaining\":" + String((int)queueCount) + ",\"timestamp\":\"" + timeIST() + "\"}");
+  }
+}
+
+void broadcastTimeTick() {
+  static uint32_t last = 0;
+  if (millis() - last < 30000UL) return;
+  last = millis();
+  if (webSocket.connectedClients() == 0) return;
+  wsBroadcast(String("{\"type\":\"time_update\",\"current_time\":\"") + timeIST() + "\",\"current_date\":\"" + dateIST() +
+              "\",\"full_datetime\":\"" + jEsc(fullIST()) + "\",\"timestamp\":" + String(millis()) +
+              ",\"system_mode\":\"" + (wifiUp ? "ONLINE" : "OFFLINE") + "\"}");
+}
+
+// ========================= BUTTON =========================
+void showIP() {
+  ipUntil = millis() + 5000;
+  renderLcd();
+  if (wifiUp)
+    wsBroadcast(String("{\"type\":\"ip_display\",\"ip\":\"") + WiFi.localIP().toString() + "\",\"timestamp\":\"" + timeIST() + "\"}");
+}
+
+void handleButton() {
+  static bool stable = HIGH, last = HIGH, longDone = false;
+  static uint32_t lastChange = 0, pressStart = 0;
+  bool r = digitalRead(BUTTON_PIN);
+  if (r != last) { lastChange = millis(); last = r; }
+  if ((millis() - lastChange) > DEBOUNCE_MS && r != stable) {
+    stable = r;
+    if (stable == LOW) { pressStart = millis(); longDone = false; showIP(); }
+  }
+  if (stable == LOW && !longDone && (millis() - pressStart) >= LONG_PRESS_MS) {
+    longDone = true;
+    startPortal();
+  }
+}
+
+// ========================= WEB SERVER (HTTP) =========================
+const char PORTAL_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WiFi Setup</title>
+<style>
+body{font-family:Arial;background:#f0f0f0;padding:20px}
+.box{max-width:400px;margin:auto;background:#fff;padding:20px;border-radius:10px}
+select,input,button{width:100%;padding:10px;margin:10px 0;box-sizing:border-box}
+button{background:#4CAF50;color:#fff;border:none;cursor:pointer}
+.r{background:#2196F3}
+</style></head><body><div class="box"><h2>WiFi Setup</h2>
+<button class="r" onclick="scan()">Scan Networks</button>
+<form action="/setup" method="POST">
+<select name="ssid" id="s" required><option value="">Scanning...</option></select>
+<input type="password" name="pass" placeholder="WiFi Password">
+<button type="submit">Save &amp; Connect</button></form></div>
+<script>
+var sel=document.getElementById('s');
+function poll(){fetch('/networks').then(function(r){return r.text()}).then(function(t){
+ if(t==='WAIT'){setTimeout(poll,1500)}else{sel.innerHTML=t}})}
+function scan(){sel.innerHTML='<option>Scanning...</option>';fetch('/scan').then(poll)}
+poll();
+</script></body></html>
+)rawliteral";
+
+void handleRoot() {
+  if (portalActive) { server.send_P(200, "text/html", PORTAL_HTML); return; }
+  String h = "<!DOCTYPE html><html><head><meta charset='UTF-8'><title>RFID Attendance</title></head><body>";
+  h += "<h2>RFID Attendance System v3</h2>";
+  h += String("<p>Status: ") + (wifiUp ? "ONLINE" : "OFFLINE") + "</p>";
+  h += "<p>Time: " + htmlEsc(fullIST()) + "</p>";
+  h += "<p>WebSocket: ws://" + WiFi.localIP().toString() + ":81</p>";
+  h += "<p>Members: " + String(memberCount) + " | Pending sync: " + String((int)queueCount) + "</p>";
+  h += "<p>Free heap: " + String(ESP.getFreeHeap()) + " bytes</p></body></html>";
+  server.send(200, "text/html", h);
+}
+
+void handleScanReq() {
+  if (!portalActive) { server.send(403, "text/plain", "Forbidden"); return; }
+  WiFi.scanDelete();
+  WiFi.scanNetworks(true);
+  server.send(200, "text/plain", "OK");
+}
+
+void handleNetworks() {
+  if (!portalActive) { server.send(403, "text/plain", "Forbidden"); return; }
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) { server.send(200, "text/plain", "WAIT"); return; }
+  static int scanFails = 0;
+  if (n < 0) {
+    if (++scanFails > 3) {
+      scanFails = 0;
+      server.send(200, "text/html", "<option value=''>Scan failed - press Scan Networks again</option>");
+      return;
+    }
+    WiFi.scanNetworks(true);
+    server.send(200, "text/plain", "WAIT");
+    return;
+  }
+  scanFails = 0;
+  String o = "<option value=''>-- Select Network --</option>";
+  for (int i = 0; i < n && i < 20; i++) {
+    String s = htmlEsc(WiFi.SSID(i));
+    if (!s.length()) continue;
+    o += "<option value='" + s + "'>" + s + " (" + String(WiFi.RSSI(i)) + " dBm)</option>";
+  }
+  WiFi.scanDelete();
+  server.send(200, "text/html", o);
+}
+
+void handleSetup() {
+  if (!portalActive) { server.send(403, "text/plain", "Forbidden"); return; }
+  String ssid = server.arg("ssid"), pass = server.arg("pass");
+  if (!ssid.length()) { server.send(400, "text/plain", "SSID required"); return; }
+  addNetwork(ssid, pass);
+  server.send(200, "text/html", "<html><body><h2>Saved. Device restarting...</h2></body></html>");
+  restartAt = millis() + 2000;
+  if (restartAt == 0) restartAt = 1;
+}
+
+// ========================= WEBSOCKET IN =========================
+String jget(JsonDocument& d, const char* k) {
+  JsonVariant v = d[k];
+  if (v.isNull()) return "";
+  if (v.is<const char*>()) return String(v.as<const char*>());
+  return v.as<String>();
+}
+
+void scheduleRestart(uint32_t ms) {
+  restartAt = millis() + ms;
+  if (restartAt == 0) restartAt = 1;
+}
+
+void handleWebCommand(uint8_t num, const String& action, JsonDocument& doc) {
+  // ---- admin gate: har badlav wali command ke liye admin session chahiye ----
+  if (needsAdmin(action)) {
+    if (!isAdminClient(num)) {
+      wsSend(num, jMsg("admin_required", "Admin card required. Press Unlock Admin, then tap your admin card on the device."));
+      return;
+    }
+    if (adminCount > 0) adminSessUntil[num] = millis() + ADMIN_SESSION_MS;     // activity se session badhta hai
+  }
+
+  if (action == "get_status") { wsSend(num, buildStatus()); }
+  else if (action == "get_members") { wsSend(num, buildMembers()); }
+  else if (action == "get_attendance") { sendAttendance(num, jget(doc, "date")); }
+  else if (action == "get_time") { sendTime(num); }
+  else if (action == "request_unlock") { requestUnlock(num); }
+  else if (action == "lock_admin") {
+    adminSess[num] = false;
+    sendAdminState(num);
+    wsSend(num, jMsg("admin_locked", "Admin locked"));
+  }
+  else if (action == "add_member") {
+    String err;
+    if (addMemberRecord(jget(doc, "id"), jget(doc, "name"), jget(doc, "branch"), jget(doc, "year"), "", err)) {
+      wsBroadcast(jMsg("member_added", "Member added successfully"));
+      wsSend(num, buildMembers());
+      wsSend(num, buildStatus());
+    } else wsSend(num, jMsg("error", err));
+  }
+  else if (action == "delete_member") {
+    String nm;
+    if (deleteMemberRecord(jget(doc, "id"), nm)) {
+      wsBroadcast(jMsg("member_deleted", "Member deleted successfully"));
+      wsSend(num, buildMembers());
+      wsSend(num, buildStatus());
+    } else wsSend(num, jMsg("error", "Member not found or save failed"));
+  }
+  else if (action == "smart_write") {
+    startSmartCardWrite(jget(doc, "id"), jget(doc, "name"), jget(doc, "branch"), jget(doc, "year"));
+  }
+  else if (action == "bind_card") { startBindCard(jget(doc, "id")); }
+  else if (action == "secure_card") { startSecureCard(); }
+  else if (action == "admin_add_card") { startAdminCard(jget(doc, "name")); }
+  else if (action == "admin_remove") {
+    if (removeAdminByName(jget(doc, "name"))) {
+      wsBroadcast(jMsg("admin_removed", "Admin removed"));
+      for (uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++) if (webSocket.clientIsConnected(i)) sendAdminState(i);
+    } else wsSend(num, jMsg("error", "Cannot remove (not found, or it is the last admin)"));
+  }
+  else if (action == "wifi_card_write") { startWifiCard(jget(doc, "ssid"), jget(doc, "password")); }
+  else if (action == "award_credits") {
+    String err;
+    String by = adminCount > 0 ? adminNameOf[num] : String("open-mode");
+    if (startAward(jget(doc, "id"), jget(doc, "project"), jget(doc, "credits").toInt(), jget(doc, "note"), by, err))
+      wsSend(num, jMsg("award_started", "Sending credits to Google Sheet..."));
+    else wsSend(num, jMsg("error", err));
+  }
+  else if (action == "backup_now") {
+    bool ok = startBackup();
+    wsSend(num, jMsg(ok ? "backup_started" : "error", ok ? "Backup started" : "Backup cannot start (need WiFi, time, URL, or device is busy)"));
+  }
+  else if (action == "restore_members") {
+    bool ok = startRestore();
+    wsSend(num, jMsg(ok ? "restore_started" : "error", ok ? "Restore requested" : "Restore cannot start (need WiFi + Sheet URL, or device is busy)"));
+  }
+  else if (action == "cancel_write") {
+    pendMode = PEND_NONE;
+    wsSend(num, jMsg("card_write_cancelled", "Card write cancelled"));
+  }
+  else if (action == "mark_absent") {
+    // Absent ab store nahi hota, dashboard par automatically calculate hota hai
+    String d = jget(doc, "date");
+    wsSend(num, String("{\"type\":\"absent_marked\",\"date\":\"") + jEsc(d) + "\",\"timestamp\":\"" + timeIST() + "\"}");
+    sendAttendance(num, d);
+  }
+  else if (action == "health_check") { printHealth(); wsSend(num, jMsg("health_check_complete", "Health check completed")); }
+  else if (action == "maintenance") { purgeOldLogs(LOG_KEEP_DAYS); wsSend(num, jMsg("maintenance_complete", "Maintenance completed")); }
+  else if (action == "sync_offline") {
+    if (wifiUp && queueCount > 0) {
+      resetBackoff = true;
+      wsSend(num, String("{\"type\":\"offline_sync_started\",\"message\":\"Sync started\",\"count\":") + String((int)queueCount) + "}");
+    } else wsSend(num, jMsg("error", wifiUp ? "No offline data to sync" : "WiFi not connected"));
+  }
+  else if (action == "clear_offline") { clearQueue(); wsSend(num, jMsg("offline_data_cleared", "All pending sync data cleared")); }
+  else if (action == "restart") {
+    wsBroadcast(jMsg("restart_initiated", "System restarting in 3 seconds"));
+    scheduleRestart(3000);
+  }
+  else if (action == "change_wifi_network") {
+    String ssid = jget(doc, "ssid"), pass = jget(doc, "password");
+    if (ssid.length()) {
+      addNetwork(ssid, pass);
+      wsBroadcast(String("{\"type\":\"wifi_change_success\",\"message\":\"WiFi credentials saved. Restarting...\",\"ssid\":\"") +
+                  jEsc(ssid) + "\",\"timestamp\":\"" + timeIST() + "\"}");
+      scheduleRestart(3000);
+    } else wsSend(num, jMsg("wifi_change_failed", "SSID cannot be empty"));
+  }
+  else if (action == "update_all_google_sheet_urls") {
+    String u = jget(doc, "url");
+    if (u.startsWith("https://")) {
+      prefs.begin("config", false);
+      prefs.putString("sheet_url", u);
+      prefs.end();
+      { Lock l; sheetURL = u; }
+      wsSend(num, String("{\"type\":\"url_update_success\",\"message\":\"Google Sheets URL updated successfully\",\"new_url\":\"") +
+                  jEsc(u) + "\"}");
+    } else wsSend(num, jMsg("url_update_failed", "Invalid URL! Must start with https://"));
+  }
+  else { wsSend(num, jMsg("error", "Unknown action: " + action)); }
+}
+
+void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length) {
+  if (num >= WEBSOCKETS_SERVER_CLIENT_MAX) return;
+  switch (type) {
+    case WStype_DISCONNECTED:
+      wsAuthed[num] = false;
+      adminSess[num] = false;
+      if (unlockReqClient == (int)num) unlockReqClient = -1;
+      break;
+    case WStype_CONNECTED:
+      wsAuthed[num] = (strlen(WS_PIN) == 0);
+      adminSess[num] = false;
+      adminNameOf[num] = "";
+      if (wsAuthed[num]) sendInitial(num);
+      else wsSend(num, jMsg("auth_required", "Send {\"action\":\"auth\",\"pin\":\"...\"}"));
+      break;
+    case WStype_TEXT: {
+      StaticJsonDocument<1024> doc;
+      DeserializationError err = deserializeJson(doc, (const char*)payload, length);
+      if (err) { wsSend(num, jMsg("error", "Invalid JSON")); return; }
+      String action = jget(doc, "action");
+      if (action == "auth") {
+        if (strlen(WS_PIN) == 0 || jget(doc, "pin") == WS_PIN) {
+          wsAuthed[num] = true;
+          wsSend(num, jMsg("auth_ok", "Authenticated"));
+          sendInitial(num);
+        } else {
+          wsSend(num, jMsg("auth_failed", "Wrong PIN"));
+          webSocket.disconnect(num);
+        }
+        return;
+      }
+      if (!wsAuthed[num]) { wsSend(num, jMsg("auth_required", "Authenticate first")); return; }
+      handleWebCommand(num, action, doc);
+      break;
+    }
+    default: break;
+  }
+}
+
+// ========================= SERIAL COMMANDS =========================
+void runCmd(const String& cmd) {
+  if (cmd == "help") {
+    Serial.println("time | list | add id|name|branch|year | del id | att [YYYY-MM-DD]");
+    Serial.println("health | queue | clear_queue | portal | reboot | format YES");
+    Serial.println("wifi ssid|password | wifilist | sheeturl <https url>");
+    Serial.println("backup | restore | secure | admin_add <name> | admin_list | admin_clear");
+  } else if (cmd == "time") {
+    Serial.println(fullIST());
+  } else if (cmd == "list") {
+    Serial.printf("Members (%d):\n", memberCount);
+    for (int i = 0; i < memberCount; i++)
+      Serial.printf("  %s | %s | %s | %s | card:%s\n", members[i].id, members[i].name, members[i].branch, members[i].year,
+                    members[i].uid[0] ? members[i].uid : "-");
+  } else if (cmd.startsWith("add ")) {
+    String p[4];
+    if (splitPipe(cmd.substring(4), p, 4) < 4) { Serial.println("usage: add id|name|branch|year"); return; }
+    String err;
+    Serial.println(addMemberRecord(p[0], p[1], p[2], p[3], "", err) ? "Member added" : "Error: " + err);
+  } else if (cmd.startsWith("del ")) {
+    String nm;
+    String id = cmd.substring(4); id.trim();
+    Serial.println(deleteMemberRecord(id, nm) ? "Deleted " + nm : String("Not found / save failed"));
+  } else if (cmd.startsWith("att")) {
+    String d = cmd.length() > 3 ? cmd.substring(3) : String("");
+    d.trim();
+    if (!d.length()) { if (!timeValid()) { Serial.println("Time not set"); return; } d = dateIso(time(nullptr)); }
+    if (!validDate(d)) { Serial.println("Bad date"); return; }
+    DayState* st = (DayState*)malloc(sizeof(DayState) * MAX_MEMBERS);
+    if (!st) { Serial.println("No memory"); return; }
+    computeDay(d, st);
+    Serial.println("Attendance " + d);
+    for (int i = 0; i < memberCount; i++) {
+      if (!st[i].sessions) continue;
+      String state = st[i].open ? String("INSIDE") : ("OUT " + hms(st[i].lastEvent));
+      Serial.printf("  %s | IN %s | %s | total %s | visits %u\n", members[i].name, hms(st[i].firstIn).c_str(),
+                    state.c_str(), fmtDur(st[i].total).c_str(), (unsigned)st[i].sessions);
+    }
+    free(st);
+  } else if (cmd == "health") { printHealth(); }
+  else if (cmd == "queue") { Serial.printf("Pending sync: %d\n", (int)queueCount); }
+  else if (cmd == "clear_queue") { clearQueue(); Serial.println("Queue cleared"); }
+  else if (cmd.startsWith("wifi ")) {
+    String p[2];
+    if (splitPipe(cmd.substring(5), p, 2) < 1 || !p[0].length()) { Serial.println("usage: wifi ssid|password"); return; }
+    addNetwork(p[0], p[1]);
+    Serial.println("Saved. Restarting...");
+    scheduleRestart(1500);
+  } else if (cmd == "wifilist") {
+    loadNets();
+    Serial.printf("Saved networks (%d):\n", netCount);
+    for (int i = 0; i < netCount; i++) Serial.println("  " + String(i + 1) + ". " + netSsid[i]);
+  } else if (cmd == "portal") { startPortal(); }
+  else if (cmd.startsWith("sheeturl ")) {
+    String u = cmd.substring(9);
+    u.trim();
+    if (u.startsWith("https://")) {
+      prefs.begin("config", false);
+      prefs.putString("sheet_url", u);
+      prefs.end();
+      { Lock l; sheetURL = u; }
+      Serial.println("Sheet URL saved");
+    } else Serial.println("URL must start with https://");
+  }
+  else if (cmd == "backup") { Serial.println(startBackup() ? "Backup started" : "Cannot start (need WiFi + time + URL, or job busy)"); }
+  else if (cmd == "restore") { Serial.println(startRestore() ? "Restore started (merge)" : "Cannot start"); }
+  else if (cmd == "secure") { startSecureCard(); Serial.println("Place card on reader (60s)"); }
+  else if (cmd.startsWith("admin_add")) {
+    String nm = cmd.length() > 9 ? cmd.substring(9) : String("");
+    nm.trim();
+    if (!nm.length()) { Serial.println("usage: admin_add <name>"); return; }
+    startAdminCard(nm);
+    Serial.println("Place the NEW admin card on the reader (60s)");
+  }
+  else if (cmd == "admin_list") {
+    Serial.printf("Admins (%d):\n", adminCount);
+    for (int i = 0; i < adminCount; i++) Serial.printf("  %d. %s  (UID %s)\n", i + 1, admins[i].name, admins[i].uid);
+    if (adminCount == 0) Serial.println("  none - system is in OPEN mode (anyone on the network can edit)");
+  }
+  else if (cmd == "admin_clear") { adminCount = 0; saveAdmins(); Serial.println("All admin cards removed. System is in OPEN mode."); }
+  else if (cmd == "reboot") { scheduleRestart(500); }
+  else if (cmd == "format YES") { LittleFS.format(); Serial.println("Formatted. Rebooting"); scheduleRestart(500); }
+  else Serial.println("Unknown. Type: help");
+}
+
+void handleSerial() {
+  static String buf;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      String cmd = buf; buf = "";
+      cmd.trim();
+      if (cmd.length()) runCmd(cmd);
+    } else if (buf.length() < 200) buf += c;
+  }
+}
+
+// ========================= WATCHDOG / RTC =========================
+void wdtBegin() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  esp_task_wdt_config_t cfg;
+  cfg.timeout_ms = 30000;
+  cfg.idle_core_mask = 0;
+  cfg.trigger_panic = true;
+  esp_task_wdt_reconfigure(&cfg);
+#else
+  esp_task_wdt_init(30, true);
+#endif
+  esp_task_wdt_add(NULL);
+}
+
+// ========================= SETUP / LOOP =========================
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  fsMutex = xSemaphoreCreateRecursiveMutex();
+  for (int i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++) wsAuthed[i] = false;
+  memset(today, 0, sizeof(today));
+
+  setenv("TZ", "IST-5:30", 1);
+  tzset();
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  initLcd();
+  lcdRow(0, "Attendance Sys");
+  lcdRow(1, "Starting v3.3...");
+  Serial.println("\n=== RFID Attendance v3 starting ===");
+
+  if (!LittleFS.begin(true)) {
+    lcdRow(0, "FS ERROR");
+    lcdRow(1, "Restarting...");
+    beepError();
+    delay(5000);
+    ESP.restart();
+  }
+  LittleFS.remove(TMP_FILE);
+
+  SPI.begin();
+  mfrc522.PCD_Init();
+  mfrc522.PCD_SetAntennaGain(mfrc522.RxGain_max);
+  rfidHealthCheck();
+
+#if USE_DS3231
+  rtcOk = rtc.begin();
+  if (rtcOk && !rtc.lostPower()) {
+    uint32_t e = rtc.now().unixtime();
+    if (e > VALID_EPOCH) { struct timeval tv = { (time_t)e, 0 }; settimeofday(&tv, NULL); }
+  }
+#endif
+
+  loadMembers();
+  loadAdmins();
+  queueCount = countQueue();
+
+  prefs.begin("config", true);
+  sheetURL = prefs.getString("sheet_url", DEFAULT_SHEET_URL);
+  prefs.end();
+  prefs.begin("state", false);
+  bkDone = prefs.getString("bk_done", "");
+  prefs.end();
+
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.mode(WIFI_STA);
+  beginSta();
+  if (!hasCreds) startPortal();
+
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/status", HTTP_GET, []() { server.send(200, "application/json", buildStatus()); });
+  server.on("/scan", HTTP_GET, handleScanReq);
+  server.on("/networks", HTTP_GET, handleNetworks);
+  server.on("/setup", HTTP_POST, handleSetup);
+  server.onNotFound([]() { server.send(404, "text/plain", "Not Found"); });
+  server.begin();
+
+  webSocket.begin();
+  webSocket.onEvent(webSocketEvent);
+  webSocket.enableHeartbeat(15000, 3000, 2);
+
+  xTaskCreatePinnedToCore(netTask, "netTask", 12288, NULL, 1, NULL, 0);
+  wdtBegin();
+
+  Serial.printf("Members: %d | Pending sync: %d | Time valid: %s\n", memberCount, (int)queueCount, timeValid() ? "yes" : "no");
+  Serial.println("Type 'help' for serial commands");
+  beep(1, 200, 0);
+  showMsg("System Ready", String(memberCount) + " members", 1500);
+}
+
+void loop() {
+  esp_task_wdt_reset();
+
+  handleButton();
+  adminTick();
+  jobTick();
+  backupTick();
+  wifiTick();
+  server.handleClient();
+  webSocket.loop();
+#if ENABLE_OTA
+  if (otaStarted) ArduinoOTA.handle();
+#endif
+
+  if (pendMode != PEND_NONE) handlePending();
+  else handleScan();
+
+  autoCheckoutTick();
+  housekeepingTick();
+  healthTick();
+  syncEventTick();
+  broadcastTimeTick();
+  handleSerial();
+  updateDisplay();
+
+  if (restartAt && (int32_t)(millis() - restartAt) >= 0) ESP.restart();
+  delay(5);
+}
